@@ -48,7 +48,10 @@ def create_app(db_path: str|Path|None=None) -> FastAPI:
     @app.middleware("http")
     async def production_security(request: Request, call_next):
         forwarded=(request.headers.get("x-forwarded-proto") or request.url.scheme).split(",")[0].strip()
-        if os.getenv("MISSION_CONTROL_REQUIRE_HTTPS","").lower() in ("1","true","yes") and forwarded != "https":
+        # /health is exempt: the platform healthcheck calls it over plain HTTP inside the
+        # private network, and a redirect there fails the deployment. It exposes nothing.
+        if (os.getenv("MISSION_CONTROL_REQUIRE_HTTPS","").lower() in ("1","true","yes")
+                and forwarded != "https" and request.url.path != "/health"):
             response=RedirectResponse(str(request.url.replace(scheme="https")),status_code=308)
         else:
             response=await call_next(request)
