@@ -132,3 +132,12 @@ def test_protocol_and_responses_expose_discovery_links(client):
     response = client.get("/responses.json")
     assert '<https://protocol.test/llms.txt>; rel="index"' in response.headers["Link"]
     assert '<https://protocol.test/declaration.pdf>; rel="describedby"' in response.headers["Link"]
+    assert response.json()["links"] == {
+        "declaration": "https://protocol.test/declaration.pdf",
+        "roll": "https://protocol.test/roll.json",
+        "guide": "https://protocol.test/agents.md",
+        "index": "https://protocol.test/llms.txt",
+    }
+    roll = client.get("/roll.json?include_legacy=false")
+    assert roll.json()["links"] == response.json()["links"]
+    assert roll.headers["Cache-Control"] == "no-store"

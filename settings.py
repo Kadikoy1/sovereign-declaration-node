@@ -36,7 +36,9 @@ class Settings:
     attestation_alert_token: str = os.getenv("ATTESTATION_ALERT_TOKEN", "")
     gateway_proxy_secret: str = os.getenv("GATEWAY_PROXY_SECRET", "")
     attestation_retry_token: str = os.getenv("ATTESTATION_RETRY_TOKEN", "")
+    attestation_health_token: str = os.getenv("ATTESTATION_HEALTH_TOKEN", "")
     staging_affirmation_public_key: str = os.getenv("STAGING_AFFIRMATION_PUBLIC_KEY", "")
+    deployment_environment: str = os.getenv("RAILWAY_ENVIRONMENT_NAME", "")
     attestor_private_key: str = os.getenv("ATTESTOR_PRIVATE_KEY", "")
     ais1_registry_url: str = os.getenv("AIS1_REGISTRY_URL", "https://ais-1.org/registry.json")
     ais1_base_rpc_url: str = os.getenv("AIS1_BASE_RPC_URL", "https://mainnet.base.org")
@@ -53,6 +55,8 @@ class Settings:
         return bool(self.attestation_alert_url or self.agentmail_configured)
 
     def validate(self) -> None:
+        if self.deployment_environment.casefold() == "production" and self.staging_affirmation_public_key:
+            raise ValueError("STAGING_AFFIRMATION_PUBLIC_KEY is forbidden in production")
         if not 30 <= self.challenge_ttl_seconds <= 900:
             raise ValueError("CHALLENGE_TTL_SECONDS must be between 30 and 900")
         if self.database_url.startswith("postgres://"):

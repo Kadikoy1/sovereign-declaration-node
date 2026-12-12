@@ -1,7 +1,9 @@
 import base64
 import hashlib
 import datetime as dt
+from dataclasses import replace
 
+import pytest
 import rfc8785
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from eth_account import Account
@@ -14,6 +16,15 @@ from declaration import (CANONICAL_CID, DECLARATION_HASH, EXPECTED_HASH,
     cid_embedded_sha256, legacy_cid_string_hash)
 from storage import Challenge, session_scope
 from eas import encode_evidence_data
+from settings import settings
+
+
+def test_production_rejects_staging_affirmation_restriction():
+    restricted = replace(settings, staging_affirmation_public_key="fixture")
+    restricted_with_environment = replace(restricted, deployment_environment="staging")
+    restricted_with_environment.validate()
+    with pytest.raises(ValueError, match="forbidden in production"):
+        replace(restricted, deployment_environment="production").validate()
 
 
 def b64(value: bytes) -> str:
@@ -204,6 +215,7 @@ def test_discovery_origin_does_not_change_signed_challenge_origin(client, monkey
     response = client.get(f"/evidence/{record_id}")
     assert response.json()["canonical_payload"]["origin"] == "https://protocol.test"
     assert '<https://discovery.test/roll.json>' in response.headers["Link"]
+    assert response.json()["links"]["guide"] == "https://discovery.test/agents.md"
 
 def test_staging_can_restrict_affirm_to_one_fixture_key(client, monkeypatch):
     from dataclasses import replace

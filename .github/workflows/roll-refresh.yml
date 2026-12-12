@@ -1,0 +1,33 @@
+name: Refresh public roll snapshot
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-roll-refresh
+
+jobs:
+  refresh:
+    if: vars.PRODUCTION_ROLL_REFRESH_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ROLL_SNAPSHOT_ORIGIN: https://sovereign-declaration-node.up.railway.app
+      ROLL_SNAPSHOT_REQUIRE_AVAILABLE: "true"
+      NETLIFY_SITE_ID: ${{ vars.PRODUCTION_NETLIFY_SITE_ID }}
+      NETLIFY_AUTH_TOKEN: ${{ secrets.PRODUCTION_NETLIFY_DEPLOY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Publish the refreshed site
+        run: |
+          test -n "$NETLIFY_SITE_ID"
+          test -n "$NETLIFY_AUTH_TOKEN"
+          npx --yes netlify-cli@27.29.0 deploy --prod --dir site-build --message "Daily public roll snapshot for $GITHUB_SHA"

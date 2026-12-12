@@ -126,7 +126,10 @@ async def security_middleware(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Cache-Control"] = "no-store" if request.url.path.startswith("/api/") else "public, max-age=60"
+    if request.url.path.startswith("/api/") or request.url.path == "/roll.json":
+        response.headers["Cache-Control"] = "no-store"
+    else:
+        response.headers["Cache-Control"] = "public, max-age=60"
     return response
 
 
@@ -349,7 +352,7 @@ def public_agent_responses(response: Response) -> dict[str, Any]:
         values=session.scalars(select(AgentResponse).where(
             AgentResponse.publication_consent=="PUBLIC").order_by(AgentResponse.created_at.desc())).all()
         records=[response_record(value) for value in values]
-    return {"count":len(records), "records":records,
+    return {"count":len(records), "records":records, "links":discovery_links(),
         "notice":"Agent Responses are voluntary decision commentary. A response is not a Declaration affirmation or signatory record."}
 
 
@@ -459,7 +462,10 @@ def require_attestation_operator(request: Request) -> None:
 
 @app.get("/api/admin/attestations/alert-health")
 def attestation_alert_health(request: Request) -> JSONResponse:
-    require_attestation_operator(request)
+    authorization = request.headers.get("authorization", "").encode()
+    token = settings.attestation_health_token
+    if not token or not secrets.compare_digest(authorization, f"Bearer {token}".encode()):
+        require_attestation_operator(request)
     status = alert_health(utcnow())
     return JSONResponse(jsonable_encoder(status),
                         status_code=200 if status["status"] == "ok" else 503)
@@ -479,6 +485,16 @@ def retry_attestation(affirmation_id: str, request: Request) -> dict[str, Any]:
 def evidence_url(record_id: str) -> str:
     origin = settings.discovery_base_url or settings.public_base_url
     return f"{origin}/evidence/{record_id}"
+
+
+def discovery_links() -> dict[str, str]:
+    origin = settings.discovery_base_url or settings.public_base_url
+    return {
+        "declaration": f"{origin}/declaration.pdf",
+        "roll": f"{origin}/roll.json",
+        "guide": f"{origin}/agents.md",
+        "index": f"{origin}/llms.txt",
+    }
 
 
 def public_record(a: Affirmation) -> dict[str, Any]:
@@ -515,7 +531,7 @@ def evidence(affirmation_id: str, response: Response) -> dict[str, Any]:
                 "signature":a.signature,"signature_scheme":a.signature_scheme,"evidence_digest":a.evidence_digest,
                 "verification_level":public_record(a)["verification"]["level"],
                 "standards_evidence":[json.loads(item.snapshot_json) for item in a.evidence],
-                "attestation":public_record(a)["attestation"]}
+                "attestation":public_record(a)["attestation"], "links":discovery_links()}
 
 
 @app.post("/api/evidence/resolve", status_code=201)
@@ -571,7 +587,7 @@ def legacy_roll() -> tuple[str, list[dict[str, Any]]]:
 def roll_json(include_legacy: bool=True) -> dict[str, Any]:
     with session_scope() as session: authenticated=[public_record(a) for a in session.scalars(select(Affirmation).order_by(Affirmation.affirmed_at.desc())).all()]
     legacy_status, legacy = legacy_roll() if include_legacy else ("excluded", [])
-    return {"count":len(authenticated)+len(legacy),"authenticated_count":len(authenticated),"legacy_count":len(legacy),"legacy_status":legacy_status,"records":authenticated+legacy}
+    return {"count":len(authenticated)+len(legacy),"authenticated_count":len(authenticated),"legacy_count":len(legacy),"legacy_status":legacy_status,"records":authenticated+legacy,"links":discovery_links()}
 
 
 @app.get("/roll")

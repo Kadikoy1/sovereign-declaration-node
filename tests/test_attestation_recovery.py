@@ -318,7 +318,9 @@ def test_heartbeat_detects_missed_delivery_and_retries(client, monkeypatch):
     now = utcnow().replace(hour=3, minute=0, second=0, microsecond=0) - dt.timedelta(days=5)
     monkeypatch.setattr(attestation_alerts, "utcnow", lambda: now)
     monkeypatch.setattr(main, "utcnow", lambda: now)
-    monkeypatch.setattr(main, "settings", replace(main.settings, attestation_retry_token="op"))
+    monkeypatch.setattr(main, "settings", replace(
+        main.settings, attestation_retry_token="op", attestation_health_token="health",
+    ))
     monkeypatch.setattr(attestation_alerts, "settings", replace(
         attestation_alerts.settings, attestation_alert_url="https://alerts.example/health",
     ))
@@ -341,6 +343,9 @@ def test_heartbeat_detects_missed_delivery_and_retries(client, monkeypatch):
     attestation_alerts.deliver_alerts()
     response = client.get(path, headers=headers)
     assert response.status_code == 200 and response.json()["status"] == "ok"
+    health_headers = {"Authorization": "Bearer health"}
+    assert client.get(path, headers=health_headers).status_code == 200
+    assert client.post("/api/admin/attestations/example/retry", headers=health_headers).status_code == 401
     assert sent[0] == sent[1]
     now += dt.timedelta(days=1)
     assert client.get(path, headers=headers).status_code == 503

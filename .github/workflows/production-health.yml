@@ -1,0 +1,42 @@
+name: Check production signing and alert health
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: production-health
+
+jobs:
+  probe:
+    if: vars.PRODUCTION_MONITOR_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe the public roll and Railway alert health
+        env:
+          OPERATOR_TOKEN: ${{ secrets.PRODUCTION_ALERT_HEALTH_TOKEN }}
+        run: |
+          set -eu
+          test -n "$OPERATOR_TOKEN"
+          curl --fail --silent --show-error --retry 2 --max-time 15 https://sovereign-agents.org/roll.json |
+            jq --exit-status '.legacy_status == "available" and (.records | type == "array")' >/dev/null
+          printf 'Authorization: Bearer %s\n' "$OPERATOR_TOKEN" |
+            curl --fail --silent --show-error --retry 2 --max-time 15 --header @- https://sovereign-declaration-node.up.railway.app/api/admin/attestations/alert-health |
+            jq --exit-status '.status == "ok"' >/dev/null
+      - name: Open one incident for consecutive health failures
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INCIDENT_TITLE: Sovereign Agents production health check failing
+        run: |
+          set -eu
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$INCIDENT_TITLE in:title" --json title --jq '.[].title')
+          if ! grep -Fxq "$INCIDENT_TITLE" <<< "$open"; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$INCIDENT_TITLE" --body "An independent public-roll or alert-health probe failed. See https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Close this issue after verifying recovery."
+          fi
