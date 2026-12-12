@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 def _origins() -> tuple[str, ...]:
@@ -28,6 +29,8 @@ class Settings:
     eas_graphql: str = os.getenv("EAS_GRAPHQL", "https://base-sepolia.easscan.org/graphql")
     eas_explorer: str = os.getenv("EAS_EXPLORER", "https://base-sepolia.easscan.org")
     eas_max_fee_gwei: int = int(os.getenv("EAS_MAX_FEE_GWEI", "10"))
+    attestation_alert_url: str = os.getenv("ATTESTATION_ALERT_URL", "")
+    attestation_alert_token: str = os.getenv("ATTESTATION_ALERT_TOKEN", "")
     gateway_proxy_secret: str = os.getenv("GATEWAY_PROXY_SECRET", "")
     attestation_retry_token: str = os.getenv("ATTESTATION_RETRY_TOKEN", "")
     attestor_private_key: str = os.getenv("ATTESTOR_PRIVATE_KEY", "")
@@ -42,6 +45,10 @@ class Settings:
             raise ValueError("CHALLENGE_TTL_SECONDS must be between 30 and 900")
         if self.database_url.startswith("postgres://"):
             raise ValueError("Use postgresql+psycopg:// for DATABASE_URL")
+        if self.attestation_alert_url:
+            target = urlsplit(self.attestation_alert_url)
+            if target.scheme != "https" or not target.hostname or target.username or target.password or target.fragment:
+                raise ValueError("ATTESTATION_ALERT_URL must be a credential-free HTTPS webhook URL")
         if self.eas_max_fee_gwei <= 0:
             raise ValueError("EAS_MAX_FEE_GWEI must be positive")
         if self.gateway_proxy_secret and len(self.gateway_proxy_secret.encode()) < 32:

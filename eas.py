@@ -28,6 +28,10 @@ def encode_evidence_data(data: dict[str, Any]) -> bytes:
     )
 
 
+class EasFeeCapExceeded(Exception):
+    pass
+
+
 class EasChain:
     def __init__(self) -> None:
         self.web3 = Web3(Web3.HTTPProvider(settings.base_rpc_url, request_kwargs={"timeout": 15}))
@@ -54,8 +58,9 @@ class EasChain:
             return None
 
     def receipt_result(self, receipt: Any, tx_hash: str) -> dict[str, Any]:
-        if (receipt.blockNumber > self.web3.eth.get_block("finalized").number
-                or self.web3.eth.get_block(receipt.blockNumber).hash != receipt.blockHash):
+        if self.web3.eth.get_block(receipt.blockNumber).hash != receipt.blockHash:
+            return {"status": "pending", "transaction_hash": tx_hash, "error_code": "EAS_RECEIPT_NONCANONICAL"}
+        if receipt.blockNumber > self.web3.eth.get_block("finalized").number:
             return {"status": "pending", "transaction_hash": tx_hash, "error_code": "EAS_AWAITING_FINALITY"}
         if receipt.status == 0:
             return {"status": "failed", "transaction_hash": tx_hash, "error_code": "EAS_TRANSACTION_REVERTED"}
@@ -108,7 +113,7 @@ class EasChain:
 
     def _sign(self, tx: dict[str, Any]) -> tuple[str, str]:
         if tx["maxFeePerGas"] > self.web3.to_wei(settings.eas_max_fee_gwei, "gwei"):
-            raise ValueError("EAS fee cap exceeded")
+            raise EasFeeCapExceeded("EAS fee cap exceeded")
         signed = self.account.sign_transaction(tx)
         return signed.hash.hex(), signed.raw_transaction.hex()
 

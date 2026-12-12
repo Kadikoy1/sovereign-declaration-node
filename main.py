@@ -29,6 +29,7 @@ from ais1 import AIS1Resolver
 from declaration import (AFFIRMATION_TEXT, CANONICAL_CID, DECLARATION_HASH,
     DECLARATION_VERSION, LEGACY_DECLARATION_HASH, LEGACY_HASH_SEMANTICS,
     PROTOCOL_VERSION, canonical_pdf_path)
+from attestation_alerts import deliver_alerts
 from attestations import AttestationNotFound, AttestationUnavailable, process_attestation, sweep_attestations
 from eas import V01_EAS_SCHEMA
 from evidence import EvidenceResolverRegistry
@@ -61,6 +62,7 @@ async def attestation_recovery_loop() -> None:
     while True:
         try:
             await asyncio.to_thread(sweep_attestations)
+            await asyncio.to_thread(deliver_alerts)
         except SQLAlchemyError:
             LOG.warning("Attestation sweep deferred because the database is unavailable")
         await asyncio.sleep(60)

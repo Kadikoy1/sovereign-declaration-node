@@ -102,14 +102,23 @@ This repository does not authorize deployment, DNS changes, mainnet schema regis
 ## Recovery and gateway review
 
 The attester key should be dedicated to this service. Database rows serialize signing to
-one in-flight nonce per network and attester across replicas. The recovery sweep starts
+one allocation at a time per network and attester across replicas. The allocation can
+advance after canonical inclusion, while each affirmation stays pending until finality.
+If a non-finalized receipt disappears, recovery keeps its original nonce. The recovery sweep starts
 with the API and checks stale claims and pending work every minute. It persists each
 signed variant before broadcast. After ten minutes without a receipt, it can replace the
 transaction at the same nonce with higher fees, bounded by `EAS_MAX_FEE_GWEI` (default
 10). A finalized revert permits a fresh submission. An advanced finalized nonce without a
 matching receipt requires manual reconciliation. Older ambiguous broadcasts are also held
 for manual review. Apply `migrations/003_attestation_recovery.sql` where SQL migrations
-are managed separately from startup.
+are managed separately from startup, followed by `004_attestation_alerts.sql`.
+
+The recovery sweep queues failures, manual-reconciliation cases and fee-cap hits
+in the durable alert outbox. Configure `ATTESTATION_ALERT_URL` and, if required,
+`ATTESTATION_ALERT_TOKEN` to an approved HTTPS notification relay. The relay can
+route events to email or another operator channel. It should deduplicate by
+`Idempotency-Key`. Unsent events are retained and retried; no recipient is
+contacted until a webhook is configured.
 
 Use the separate `ATTESTATION_RETRY_TOKEN` on the node for operator retries at
 `POST /api/admin/attestations/{affirmation_id}/retry`. The endpoint is outside the

@@ -109,6 +109,16 @@ class AttestationTransaction(Base):
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class AttestationAlert(Base):
+    __tablename__ = "attestation_alerts"
+    id: Mapped[str] = mapped_column(String(110), primary_key=True)
+    affirmation_id: Mapped[str] = mapped_column(ForeignKey("attestations.affirmation_id"), nullable=False)
+    error_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_attempt: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    delivered_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class EvidenceSnapshot(Base):
     __tablename__ = "evidence_snapshots"
     __table_args__ = (UniqueConstraint("affirmation_id", "evidence_digest", name="uq_affirmation_evidence"),)

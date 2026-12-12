@@ -225,3 +225,65 @@ def test_finalized_revert_allows_fresh_nonce(client, monkeypatch, chain):
     assert attestations.process_attestation(record_id)["error_code"] == "EAS_TRANSACTION_REVERTED"
     attestations.process_attestation(record_id)
     assert [nonce for _, nonce in chain.prepared] == [40, 41]
+
+
+def test_inclusion_advances_allocation_without_ending_finality_tracking(client, monkeypatch, chain):
+    first = affirm(client, "did:test:included")
+    second = affirm(client, "did:test:after-inclusion")
+    chain.sender = "0x" + "66" * 20
+    chain.nonce = 50
+    enable_chain(monkeypatch)
+    original = attestations.process_attestation(first)["transaction_hash"]
+    chain.receipts[original] = {"status": "pending", "error_code": "EAS_AWAITING_FINALITY"}
+    chain.nonce = 51
+    assert attestations.process_attestation(first)["status"] == "pending"
+    next_hash = attestations.process_attestation(second)["transaction_hash"]
+    assert next_hash != original
+    assert [nonce for _, nonce in chain.prepared] == [50, 51]
+
+    # Simulate a non-finalized reorg while the later nonce owns the allocation.
+    del chain.receipts[original]
+    chain.nonce = 50
+    with session_scope() as session:
+        session.get(AttestationTransaction, original).created_at = utcnow() - dt.timedelta(minutes=15)
+    monkeypatch.setattr(chain, "replacement", lambda raw: ("e" * 64, raw + "01"))
+    replacement = attestations.process_attestation(first)
+    with session_scope() as session:
+        assert session.get(AttestationTransaction, replacement["transaction_hash"]).nonce == 50
+        assert session.get(AttestationTransaction, next_hash).nonce == 51
+    assert [nonce for _, nonce in chain.prepared] == [50, 51]
+
+
+def test_fee_cap_alert_is_durable_and_delivered_once(client, monkeypatch, chain):
+    import attestation_alerts
+    from eas import EasFeeCapExceeded
+    from storage import AttestationAlert
+
+    record_id = affirm(client, "did:test:fee-cap-alert")
+    chain.sender = "0x" + "77" * 20
+    chain.nonce = 60
+    enable_chain(monkeypatch)
+
+    def blocked(*args):
+        raise EasFeeCapExceeded()
+
+    monkeypatch.setattr(chain, "prepare", blocked)
+    for _ in range(2):
+        assert attestations.process_attestation(record_id)["error_code"] == "EAS_FEE_CAP_EXCEEDED"
+    alert_id = f"{record_id}:EAS_FEE_CAP_EXCEEDED"
+    with session_scope() as session:
+        assert session.get(AttestationAlert, alert_id).delivered_at is None
+
+    monkeypatch.setattr(attestation_alerts, "settings", replace(
+        attestation_alerts.settings, attestation_alert_url="https://alerts.example/test",
+    ))
+    successes = []
+
+    def relay(alert):
+        if alert.id == alert_id:
+            successes.append(alert.id)
+
+    monkeypatch.setattr(attestation_alerts, "send_alert", relay)
+    attestation_alerts.deliver_alerts()
+    attestation_alerts.deliver_alerts()
+    assert successes == [alert_id]

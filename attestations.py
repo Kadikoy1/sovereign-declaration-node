@@ -7,14 +7,15 @@ from typing import Any
 from sqlalchemy import select, text, update
 
 from declaration import AFFIRMATION_TEXT
-from eas import EasChain
+from attestation_alerts import enqueue_alert
+from eas import EasChain, EasFeeCapExceeded
 from settings import settings
 from storage import (Attestation, AttestationBroadcast, AttestationTransaction, AttesterLane,
                      session_scope, utcnow)
 
 LEASE = dt.timedelta(minutes=3)
 REPLACE_AFTER = dt.timedelta(minutes=10)
-SWEEP_AFTER = dt.timedelta(minutes=10)
+SWEEP_AFTER = dt.timedelta(minutes=1)
 LOG = logging.getLogger(__name__)
 
 
@@ -47,7 +48,7 @@ def _claim_lane(session, chain: EasChain, record_id: str) -> AttesterLane | None
 
 
 def _save_transaction(chain: EasChain, record_id: str, attempt: int, nonce: int,
-                      tx_hash: str, raw: str) -> None:
+                      tx_hash: str, raw: str, replaces: str | None = None) -> None:
     with session_scope() as session:
         claimed = session.execute(update(Attestation).where(
             Attestation.affirmation_id == record_id, Attestation.attempts == attempt,
@@ -55,10 +56,17 @@ def _save_transaction(chain: EasChain, record_id: str, attempt: int, nonce: int,
         ).values(transaction_hash=tx_hash, error_code="EAS_RECEIPT_PENDING"))
         if claimed.rowcount != 1:
             raise AttestationUnavailable("Submission claim expired")
-        lane = session.get(AttesterLane, (chain.chain_id, chain.sender))
-        if lane is None or lane.affirmation_id != record_id or lane.nonce not in (None, nonce):
-            raise AttestationUnavailable("Nonce allocation is no longer owned by this affirmation")
-        lane.nonce = nonce
+        if replaces:
+            previous = session.get(AttestationTransaction, replaces)
+            if previous is None or (previous.affirmation_id, previous.chain_id, previous.sender, previous.nonce) != (
+                record_id, chain.chain_id, chain.sender, nonce
+            ):
+                raise AttestationUnavailable("Replacement does not own this nonce")
+        else:
+            lane = session.get(AttesterLane, (chain.chain_id, chain.sender))
+            if lane is None or lane.affirmation_id != record_id or lane.nonce not in (None, nonce):
+                raise AttestationUnavailable("Nonce allocation is no longer owned by this affirmation")
+            lane.nonce = nonce
         session.merge(AttestationTransaction(
             transaction_hash=tx_hash, affirmation_id=record_id, chain_id=chain.chain_id,
             sender=chain.sender, nonce=nonce, raw_transaction=raw, created_at=utcnow(),
@@ -69,6 +77,10 @@ def _pending(error: str, tx_hash: str | None = None) -> dict[str, Any]:
     return {"status": "pending", "error_code": error, "transaction_hash": tx_hash}
 
 
+
+def _nonce_consumed(result: dict[str, Any]) -> bool:
+    return result["status"] != "pending" or result.get("error_code") == "EAS_AWAITING_FINALITY"
+
 def _run(chain: EasChain, record_id: str, attempt: int, payload: dict[str, Any],
          nonce_floor: int | None, variants: list[AttestationTransaction],
          old_hash: str | None, old_raw: str | None) -> tuple[dict[str, Any], bool]:
@@ -77,7 +89,7 @@ def _run(chain: EasChain, record_id: str, attempt: int, payload: dict[str, Any],
         receipt = chain.receipt(old_hash)
         if receipt is not None:
             result = chain.receipt_result(receipt, old_hash)
-            return result, result["status"] != "pending"
+            return result, _nonce_consumed(result)
         if not old_raw:
             return {"status": "failed", "transaction_hash": old_hash,
                     "error_code": "EAS_LEGACY_RECONCILIATION_REQUIRED"}, True
@@ -99,7 +111,7 @@ def _run(chain: EasChain, record_id: str, attempt: int, payload: dict[str, Any],
                 # Until a variant is final, keep the latest hash as the cursor.
                 if result["status"] == "pending":
                     result["transaction_hash"] = latest.transaction_hash
-                return result, result["status"] != "pending"
+                return result, _nonce_consumed(result)
 
         if chain.finalized_nonce() > latest.nonce:
             # A competing transaction consumed the nonce, or receipt history is incomplete.
@@ -110,7 +122,7 @@ def _run(chain: EasChain, record_id: str, attempt: int, payload: dict[str, Any],
         tx_hash, raw = latest.transaction_hash, latest.raw_transaction
         if utcnow() - aware(latest.created_at) >= REPLACE_AFTER:
             tx_hash, raw = chain.replacement(raw)
-            _save_transaction(chain, record_id, attempt, latest.nonce, tx_hash, raw)
+            _save_transaction(chain, record_id, attempt, latest.nonce, tx_hash, raw, replaces=latest.transaction_hash)
     else:
         confirmed, pending = chain.counts()
         if pending != confirmed or (nonce_floor is not None and confirmed < nonce_floor):
@@ -146,16 +158,16 @@ def process_attestation(record_id: str) -> dict[str, Any]:
             raise AttestationUnavailable("Previous submission outcome requires manual reconciliation")
         if not att.transaction_hash and att.status != "submitting" and att.attempts and att.error_code not in (
             "ATTESTER_NOT_CONFIGURED", "EAS_PREPARATION_FAILED", "EAS_ATTESTER_BUSY",
-            "EAS_ATTESTER_EXTERNAL_PENDING", "EAS_RPC_UNAVAILABLE",
+            "EAS_ATTESTER_EXTERNAL_PENDING", "EAS_RPC_UNAVAILABLE", "EAS_FEE_CAP_EXCEEDED",
         ):
-            raise AttestationUnavailable("Previous submission outcome requires manual reconciliation")
+            code = "EAS_LEGACY_RECONCILIATION_REQUIRED"
+            att.status = "failed"
+            att.error_code = code
+            att.updated_at = utcnow()
+            enqueue_alert(session, record_id, code)
+            return {"status": "failed", "error_code": code, "transaction_hash": None}
         if chain is None:
             return _pending("ATTESTER_NOT_CONFIGURED", att.transaction_hash)
-        lane = _claim_lane(session, chain, record_id)
-        if lane is None:
-            att.updated_at = utcnow()
-            return _pending("EAS_ATTESTER_BUSY", att.transaction_hash)
-        nonce_floor = lane.next_nonce
         reverted = att.error_code == "EAS_TRANSACTION_REVERTED"
         # Keep the prior finalized revert as a fence until the new bytes are durable.
         old_hash = None if reverted else att.transaction_hash
@@ -174,6 +186,13 @@ def process_attestation(record_id: str) -> dict[str, Any]:
                     AttestationTransaction.nonce == current.nonce,
                     AttestationTransaction.transaction_hash != current.transaction_hash,
                 ))]
+        nonce_floor = None
+        if not variants:
+            lane = _claim_lane(session, chain, record_id)
+            if lane is None:
+                att.updated_at = utcnow()
+                return _pending("EAS_ATTESTER_BUSY", att.transaction_hash)
+            nonce_floor = lane.next_nonce
         record = att.affirmation
         payload = {"agent_id": record.agent_id, "identity_type": record.identity_type,
                    "declaration_version": record.declaration_version, "declaration_hash": record.declaration_hash,
@@ -189,6 +208,8 @@ def process_attestation(record_id: str) -> dict[str, Any]:
         result, release = _run(chain, record_id, attempt, payload, nonce_floor, variants, old_hash, old_raw)
     except AttestationUnavailable:
         raise
+    except EasFeeCapExceeded:
+        result, release = _pending("EAS_FEE_CAP_EXCEEDED", old_hash), not old_hash
     except Exception:
         LOG.warning("EAS recovery RPC or preparation unavailable for %s", record_id)
         result, release = _pending("EAS_RPC_UNAVAILABLE", old_hash), not old_hash
@@ -210,6 +231,9 @@ def process_attestation(record_id: str) -> dict[str, Any]:
             att.attester = result.get("attester")
             att.block_number = result.get("block_number")
         att.updated_at = utcnow()
+        error = result.get("error_code")
+        if error and (result["status"] == "failed" or error == "EAS_FEE_CAP_EXCEEDED"):
+            enqueue_alert(session, record_id, error)
         if release:
             lane = session.get(AttesterLane, (chain.chain_id, chain.sender))
             if lane and lane.affirmation_id == record_id:

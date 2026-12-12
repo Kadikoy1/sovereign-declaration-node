@@ -15,6 +15,8 @@ os.environ["V01_EAS_SCHEMA_UID"] = ""
 os.environ["ATTESTOR_PRIVATE_KEY"] = ""
 os.environ["GATEWAY_PROXY_SECRET"] = ""
 os.environ["ATTESTATION_RETRY_TOKEN"] = ""
+os.environ["ATTESTATION_ALERT_URL"] = ""
+os.environ["ATTESTATION_ALERT_TOKEN"] = ""
 os.environ["PUBLIC_BASE_URL"] = "https://protocol.test"
 os.environ["CORS_ORIGINS"] = "https://protocol.test"
 
