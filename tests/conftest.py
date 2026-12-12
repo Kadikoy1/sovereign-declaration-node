@@ -1,9 +1,20 @@
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DB = Path(__file__).parent / "test.db"
 DB.unlink(missing_ok=True)
-os.environ["DATABASE_URL"] = f"sqlite:///{DB.as_posix()}"
+db_url = os.getenv("SOVEREIGN_TEST_DATABASE_URL", f"sqlite:///{DB.as_posix()}")
+if not db_url.startswith("sqlite:///"):
+    target = urlsplit(db_url)
+    if (target.scheme != "postgresql+psycopg" or target.hostname not in ("localhost", "127.0.0.1", "::1")
+            or target.path != "/sovereign_test" or target.query):
+        raise ValueError("PostgreSQL tests require a disposable local sovereign_test database")
+os.environ["DATABASE_URL"] = db_url
+os.environ["V01_EAS_SCHEMA_UID"] = ""
+os.environ["ATTESTOR_PRIVATE_KEY"] = ""
+os.environ["GATEWAY_PROXY_SECRET"] = ""
+os.environ["ATTESTATION_RETRY_TOKEN"] = ""
 os.environ["PUBLIC_BASE_URL"] = "https://protocol.test"
 os.environ["CORS_ORIGINS"] = "https://protocol.test"
 
@@ -22,7 +33,6 @@ def reset_in_memory_rate_limit():
 
 @pytest.fixture(scope="session")
 def client():
-    main.submit_evidence = lambda _, record_transaction: {"status":"pending","error_code":"ATTESTER_NOT_CONFIGURED"}
     with TestClient(main.app) as value:
         yield value
     engine.dispose()

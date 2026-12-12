@@ -80,7 +80,7 @@ def test_none_consent_does_not_retain_commentary_or_commentary_derived_data(clie
 @pytest.mark.parametrize("decision", ["DECLINE", "NO_ACTION"])
 def test_non_affirmative_response_never_creates_affirmation_or_eas_work(client, monkeypatch, decision):
     calls=[]
-    monkeypatch.setattr(main, "submit_evidence", lambda value: calls.append(value))
+    monkeypatch.setattr(main, "process_attestation", lambda value: calls.append(value))
     with session_scope() as session:
         before_affirmations=session.scalar(select(func.count()).select_from(Affirmation))
         before_attestations=session.scalar(select(func.count()).select_from(Attestation))

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import hmac
+import ipaddress
+import logging
 import hashlib
 import json
 import secrets
@@ -8,7 +12,7 @@ import time
 import urllib.request
 import uuid
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 from dataclasses import asdict
@@ -18,19 +22,21 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from auth import canonical_json, evidence_digest, eip712_typed_data, verify_signature
 from ais1 import AIS1Resolver
 from declaration import (AFFIRMATION_TEXT, CANONICAL_CID, DECLARATION_HASH,
     DECLARATION_VERSION, LEGACY_DECLARATION_HASH, LEGACY_HASH_SEMANTICS,
     PROTOCOL_VERSION, canonical_pdf_path)
-from eas import V01_EAS_SCHEMA, reconcile_evidence, submit_evidence
+from attestations import AttestationNotFound, AttestationUnavailable, process_attestation, sweep_attestations
+from eas import V01_EAS_SCHEMA
 from evidence import EvidenceResolverRegistry
 from settings import settings
-from storage import (Affirmation, AgentResponse, Attestation, AttestationBroadcast, Challenge, EvidenceSnapshot,
+from storage import (Affirmation, AgentResponse, Attestation, Challenge, EvidenceSnapshot,
     init_database, session_scope, utcnow)
 
+LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).parent
 ALLOWED_SCHEMES = {"EIP712", "ED25519_RFC8785"}
 INVITATION = (
@@ -42,7 +48,23 @@ INVITATION = (
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_database()
-    yield
+    recovery = asyncio.create_task(attestation_recovery_loop())
+    try:
+        yield
+    finally:
+        recovery.cancel()
+        with suppress(asyncio.CancelledError):
+            await recovery
+
+
+async def attestation_recovery_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(sweep_attestations)
+        except SQLAlchemyError:
+            LOG.warning("Attestation sweep deferred because the database is unavailable")
+        await asyncio.sleep(60)
+
 
 
 app = FastAPI(title="Bermuda Declaration Agent", version=PROTOCOL_VERSION, lifespan=lifespan)
@@ -57,13 +79,42 @@ async def integrity_error_handler(_: Request, __: IntegrityError):
     return JSONResponse({"detail":"Duplicate or conflicting protocol record"}, status_code=409)
 
 
+async def rate_limit_key(request: Request) -> str:
+    secret = settings.gateway_proxy_secret
+    proof_headers = ("x-sa-client-ip", "x-sa-proxy-time", "x-sa-body-sha256", "x-sa-proxy-signature")
+    if not secret or not any(name in request.headers for name in proof_headers):
+        return request.client.host if request.client else "unknown"
+
+    ip, timestamp, digest, signature = (request.headers.get(name, "") for name in proof_headers)
+    address = ipaddress.ip_address(ip)
+    if "%" in ip or not timestamp.isascii() or not timestamp.isdecimal() or len(timestamp) != 10:
+        raise ValueError("Invalid gateway metadata")
+    if abs(time.time() - int(timestamp)) > 60:
+        raise ValueError("Expired gateway proof")
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+        raise ValueError("Invalid gateway digest")
+    message = f"{timestamp}\n{ip}\n{request.method}\n{request.url.path}\n{digest}"
+    expected = hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+    if len(signature) != 64 or not hmac.compare_digest(expected.encode(), signature.encode()):
+        raise ValueError("Invalid gateway signature")
+    body = await request.body()
+    if len(body) > settings.max_request_bytes or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest):
+        raise ValueError("Invalid gateway body")
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return str(address.ipv4_mapped)
+    return str(address)
+
+
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
     length = request.headers.get("content-length")
     if length and int(length) > settings.max_request_bytes:
         return JSONResponse({"detail":"Request too large"}, status_code=413, headers={"Cache-Control": "no-store"})
     if request.method == "POST":
-        key = request.client.host if request.client else "unknown"
+        try:
+            key = await rate_limit_key(request)
+        except ValueError:
+            return JSONResponse({"detail": "Invalid gateway proof"}, status_code=403, headers={"Cache-Control": "no-store"})
         now = time.monotonic(); bucket = _requests[key]
         while bucket and bucket[0] < now - 60: bucket.popleft()
         if len(bucket) >= 30:
@@ -370,77 +421,18 @@ def affirm(req: AffirmRequest, background_tasks: BackgroundTasks) -> dict[str, A
         session.add(att); session.flush(); record_id = record.id
     if settings.v01_eas_schema_uid and settings.attestor_private_key:
         # A proxy can time out before EAS confirms. Return the durable affirmation first.
-        background_tasks.add_task(process_attestation, record_id)
+        background_tasks.add_task(start_attestation, record_id)
         chain = {"status": "pending"}
     else:
         chain = process_attestation(record_id)
     return {"status":"authenticated", "affirmation_id":record_id, "verification_level":"AUTHENTICATED",
-            "evidence_digest":digest, "evidence_url":f"{settings.public_base_url}/evidence/{record_id}", "attestation":chain}
+            "evidence_digest":digest, "evidence_url":evidence_url(record_id), "attestation":chain}
 
 
-def process_attestation(record_id: str) -> dict[str, Any]:
-    # An UPDATE acquires a row lock on PostgreSQL and a write lock on SQLite.
-    with session_scope() as session:
-        session.execute(update(Attestation).where(Attestation.affirmation_id == record_id)
-                        .values(updated_at=Attestation.updated_at))
-        att = session.get(Attestation, record_id)
-        if att is None:
-            raise HTTPException(404, "Affirmation not found")
-        if att.status == "succeeded":
-            return {"status": att.status, "transaction_hash": att.transaction_hash, "uid": att.uid,
-                    "attester": att.attester, "block_number": att.block_number}
-        if att.status == "submitting" and utcnow() - dt.datetime.fromisoformat(
-            iso(att.updated_at)
-        ) < dt.timedelta(minutes=3):
-            return {"status": "pending", "error_code": "EAS_SUBMISSION_IN_PROGRESS"}
-        if att.network != settings.eas_chain or att.schema_uid not in (None, settings.v01_eas_schema_uid):
-            raise HTTPException(409, "Attestation network or schema changed")
-        previous_hash = att.transaction_hash
-        reconcile = bool(previous_hash and att.error_code != "EAS_TRANSACTION_REVERTED")
-        broadcast = session.get(AttestationBroadcast, record_id)
-        raw_transaction = broadcast.raw_transaction if broadcast else None
-        if not reconcile and att.status != "submitting" and att.attempts and att.error_code not in (
-            "ATTESTER_NOT_CONFIGURED", "EAS_PREPARATION_FAILED", "EAS_TRANSACTION_REVERTED"
-        ):
-            raise HTTPException(409, "Previous submission outcome requires manual reconciliation")
-        if not reconcile:
-            record = att.affirmation
-            payload = {"agent_id": record.agent_id, "identity_type": record.identity_type,
-                       "declaration_version": record.declaration_version, "declaration_hash": record.declaration_hash,
-                       "statement": AFFIRMATION_TEXT, "evidence_digest": record.evidence_digest,
-                       "affirmed_at": int(dt.datetime.fromisoformat(iso(record.affirmed_at)).timestamp())}
-            att.status = "submitting"
-            att.transaction_hash = None
-            att.schema_uid = settings.v01_eas_schema_uid or None
-            att.attempts += 1
-            attempt = att.attempts
-            att.updated_at = utcnow()
-
-    def record_transaction(tx_hash: str, raw_transaction: str) -> None:
-        with session_scope() as session:
-            claimed = session.execute(update(Attestation).where(
-                Attestation.affirmation_id == record_id, Attestation.attempts == attempt,
-                Attestation.status == "submitting",
-            ).values(transaction_hash=tx_hash, status="pending",
-                     error_code="EAS_RECEIPT_PENDING", updated_at=utcnow()))
-            if claimed.rowcount != 1:
-                raise HTTPException(409, "Submission claim expired")
-            session.merge(AttestationBroadcast(affirmation_id=record_id, raw_transaction=raw_transaction))
-
-    chain = reconcile_evidence(previous_hash, raw_transaction) if reconcile else submit_evidence(payload, record_transaction)
-    with session_scope() as session:
-        # A receipt lookup must not overwrite a newer submission or a completed receipt.
-        tx_hash = previous_hash if reconcile else chain.get("transaction_hash")
-        conditions = [Attestation.affirmation_id == record_id, Attestation.status != "succeeded",
-                      Attestation.transaction_hash == tx_hash]
-        if chain["status"] == "pending":
-            conditions.append(Attestation.status.in_(("pending", "submitting")))
-        if not reconcile:
-            conditions.append(Attestation.attempts == attempt)
-        session.execute(update(Attestation).where(*conditions).values(status=chain["status"], error_code=chain.get("error_code"),
-                 transaction_hash=chain.get("transaction_hash"), uid=chain.get("uid"),
-                 attester=chain.get("attester"), block_number=chain.get("block_number"), updated_at=utcnow()))
-    return chain
+def start_attestation(record_id: str) -> None:
+    # The durable sweep retries interrupted work.
+    with suppress(AttestationUnavailable):
+        process_attestation(record_id)
 
 
 @app.post("/api/admin/attestations/{affirmation_id}/retry")
@@ -451,7 +443,17 @@ def retry_attestation(affirmation_id: str, request: Request) -> dict[str, Any]:
     authorization = request.headers.get("authorization", "").encode()
     if not secrets.compare_digest(authorization, f"Bearer {token}".encode()):
         raise HTTPException(401, "Invalid retry credential")
-    return process_attestation(affirmation_id)
+    try:
+        return process_attestation(affirmation_id)
+    except AttestationNotFound as exc:
+        raise HTTPException(404, "Affirmation not found") from exc
+    except AttestationUnavailable as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def evidence_url(record_id: str) -> str:
+    origin = settings.discovery_base_url or settings.public_base_url
+    return f"{origin}/evidence/{record_id}"
 
 
 def public_record(a: Affirmation) -> dict[str, Any]:
@@ -471,7 +473,7 @@ def public_record(a: Affirmation) -> dict[str, Any]:
         "verification":{"signature_verified":True,"endpoint_verified":False,"identity_verified":identified,
             "level":"IDENTIFIED_AGENT" if identified else "AUTHENTICATED"},
         "provenance":{"discovered_via":a.discovered_via,"introduced_by":a.introduced_by,"generation":a.generation},
-        "standards_evidence":evidence_items,"evidence_digest":a.evidence_digest,"evidence_url":f"{settings.public_base_url}/evidence/{a.id}"}
+        "standards_evidence":evidence_items,"evidence_digest":a.evidence_digest,"evidence_url":evidence_url(a.id)}
 
 
 @app.get("/evidence/{affirmation_id}")
@@ -511,13 +513,20 @@ def resolve_profile_evidence(req: ResolveEvidenceRequest) -> dict[str, Any]:
             "evidence_digest":item.evidence_digest,"current_status":item.status}
 
 
-def legacy_roll() -> list[dict[str, Any]]:
+def legacy_roll() -> tuple[str, list[dict[str, Any]]]:
     query="""query($schemaId:String!){attestations(where:{schemaId:{equals:$schemaId}},orderBy:{time:desc}){id attester time revoked decodedDataJson}}"""
     body=json.dumps({"query":query,"variables":{"schemaId":settings.legacy_eas_schema_uid}}).encode()
     try:
         request=urllib.request.Request(settings.eas_graphql,data=body,headers={"Content-Type":"application/json"},method="POST")
-        with urllib.request.urlopen(request,timeout=10) as response: rows=json.loads(response.read()).get("data",{}).get("attestations",[])
-    except Exception: return []
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.loads(response.read())
+        rows = payload["data"]["attestations"]
+        if payload.get("errors") or not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in rows
+        ):
+            return "unavailable", []
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "unavailable", []
     result=[]
     for row in rows:
         fields={}
@@ -530,14 +539,14 @@ def legacy_roll() -> list[dict[str, Any]]:
             "affirmed_at":fields.get("signedAt"),"attestation":{"network":settings.eas_chain,"uid":row["id"],"verified":not row.get("revoked",False),
             "explorer":f"{settings.eas_explorer}/attestation/view/{row['id']}"},"verification":{"signature_verified":False,"level":"SELF_ASSERTED"},
             "classification":"Legacy / Hackathon PoC - authentication not established"})
-    return result
+    return "available", result
 
 
 @app.get("/roll.json")
 def roll_json(include_legacy: bool=True) -> dict[str, Any]:
     with session_scope() as session: authenticated=[public_record(a) for a in session.scalars(select(Affirmation).order_by(Affirmation.affirmed_at.desc())).all()]
-    legacy=legacy_roll() if include_legacy else []
-    return {"count":len(authenticated)+len(legacy),"authenticated_count":len(authenticated),"legacy_count":len(legacy),"records":authenticated+legacy}
+    legacy_status, legacy = legacy_roll() if include_legacy else ("excluded", [])
+    return {"count":len(authenticated)+len(legacy),"authenticated_count":len(authenticated),"legacy_count":len(legacy),"legacy_status":legacy_status,"records":authenticated+legacy}
 
 
 @app.get("/roll")
@@ -547,12 +556,12 @@ def roll_compat() -> dict[str, Any]:
         verified = [{"uid":a.attestation.uid,"agent_id":a.agent_id,"agent_name":a.display_name,"revoked":False,
             "explorer":f"{settings.eas_explorer}/attestation/view/{a.attestation.uid}" if a.attestation.uid else None,
             "verification_level":"AUTHENTICATED","classification":"Agent-authenticated signature verified",
-            "evidence_url":f"{settings.public_base_url}/evidence/{a.id}"} for a in authenticated]
-    legacy=legacy_roll()
+            "evidence_url":evidence_url(a.id)} for a in authenticated]
+    legacy_status, legacy = legacy_roll()
     legacy_compat=[{"uid":x["attestation"]["uid"],"agent_id":x["agent_id"],"agent_name":x["display_name"],
         "revoked":not x["attestation"]["verified"],"explorer":x["attestation"]["explorer"],"verification_level":"SELF_ASSERTED",
         "classification":x["classification"]} for x in legacy]
-    return {"count":len(verified)+len(legacy_compat),"signatories":verified+legacy_compat,"source":"authenticated evidence plus legacy chain"}
+    return {"count":len(verified)+len(legacy_compat),"signatories":verified+legacy_compat,"legacy_status":legacy_status,"source":"authenticated evidence plus legacy chain"}
 
 
 @app.post("/sign", status_code=410)

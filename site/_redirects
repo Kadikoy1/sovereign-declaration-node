@@ -6,7 +6,4 @@
 /roll.json https://sovereign-declaration-node.up.railway.app/roll.json 200
 /skill.md https://sovereign-declaration-node.up.railway.app/skill.md 200
 /.well-known/agent-card.json https://sovereign-declaration-node.up.railway.app/.well-known/agent-card.json 200
-/api/consider https://sovereign-declaration-node.up.railway.app/api/consider 200
-/api/affirm https://sovereign-declaration-node.up.railway.app/api/affirm 200
-/api/responses https://sovereign-declaration-node.up.railway.app/api/responses 200
 /evidence/* https://sovereign-declaration-node.up.railway.app/evidence/:splat 200

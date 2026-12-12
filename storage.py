@@ -5,7 +5,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Iterator
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
 from settings import settings
@@ -87,6 +87,26 @@ class AttestationBroadcast(Base):
     __tablename__ = "attestation_broadcasts"
     affirmation_id: Mapped[str] = mapped_column(ForeignKey("attestations.affirmation_id"), primary_key=True)
     raw_transaction: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class AttesterLane(Base):
+    __tablename__ = "attester_lanes"
+    chain_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    sender: Mapped[str] = mapped_column(String(42), primary_key=True)
+    affirmation_id: Mapped[str | None] = mapped_column(ForeignKey("attestations.affirmation_id"))
+    nonce: Mapped[int | None] = mapped_column(BigInteger)
+    next_nonce: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class AttestationTransaction(Base):
+    __tablename__ = "attestation_transactions"
+    transaction_hash: Mapped[str] = mapped_column(String(66), primary_key=True)
+    affirmation_id: Mapped[str] = mapped_column(ForeignKey("attestations.affirmation_id"), index=True)
+    chain_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sender: Mapped[str] = mapped_column(String(42), nullable=False)
+    nonce: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    raw_transaction: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class EvidenceSnapshot(Base):

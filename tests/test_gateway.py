@@ -24,9 +24,10 @@ def rewrites():
 
 def test_gateway_discovery_links_and_resources(client, rewrites):
     assert rewrites.pop("/evidence/*") == "/evidence/:splat"
-    assert set(path for path in rewrites if path.startswith("/api/")) == {
-        "/api/consider", "/api/affirm", "/api/responses",
-    }
+    assert not any(path.startswith("/api/") for path in rewrites)
+    edge = (SITE.parent / "netlify/edge-functions/protocol.js").read_text(encoding="utf-8")
+    post_paths = set(re.findall(r'"(/api/[^"]+)"', edge))
+    assert post_paths == {"/api/consider", "/api/affirm", "/api/responses"}
     paths = {
         "/protocol.json": "application/json",
         "/responses.json": "application/json",
@@ -46,7 +47,7 @@ def test_gateway_discovery_links_and_resources(client, rewrites):
         for path in re.findall(re.escape(ORIGIN) + r"(/[^\s)<>`]*)", (SITE / filename).read_text(encoding="utf-8")):
             if path.startswith("/evidence/"):
                 continue
-            assert path == "/" or path in rewrites or (SITE / path.lstrip("/")).is_file(), path
+            assert path == "/" or path in rewrites or path in post_paths or (SITE / path.lstrip("/")).is_file(), path
     assert "Disallow: /api/" in (SITE / "robots.txt").read_text()
     assert "/xmlrpc.php" not in rewrites
 
@@ -55,10 +56,72 @@ def test_gateway_post_origin_contract(client, rewrites):
     # Exercise the API upstream with the paths targeted by the Netlify rules.
     # A Netlify preview is needed separately to exercise the CDN itself.
     for path in ("/api/consider", "/api/affirm", "/api/responses"):
-        response = client.post(rewrites[path], json={})
+        response = client.post(path, json={})
         assert response.status_code == 422
         assert response.headers["content-type"].startswith("application/json")
         assert response.headers["cache-control"] == "no-store"
     response = client.get(rewrites["/evidence/*"].replace(":splat", "missing"))
     assert response.status_code == 404
     assert response.json() == {"detail": "Evidence not found"}
+
+
+def test_gateway_docs_are_clean_utf8():
+    for filename in ("agents.md", "llms.txt", "index.html", "robots.txt"):
+        content = (SITE / filename).read_text(encoding="utf-8")
+        assert not any(marker in content for marker in ("\u00e2\u20ac", "\u00c3", "\u00c2", "\ufffd")), filename
+
+
+def test_proxy_rate_limit_authenticates_ip_and_body(client, monkeypatch):
+    import hashlib
+    import hmac
+    import time
+    from dataclasses import replace
+    import main
+
+    secret = "x" * 32
+    monkeypatch.setattr(main, "settings", replace(main.settings, gateway_proxy_secret=secret))
+    path = "/api/consider"
+    body = b"{}"
+
+    def proof(ip, timestamp=None, signed_path=path):
+        timestamp = str(int(time.time()) if timestamp is None else timestamp)
+        digest = hashlib.sha256(body).hexdigest()
+        message = f"{timestamp}\n{ip}\nPOST\n{signed_path}\n{digest}".encode()
+        return {
+            "x-sa-client-ip": ip, "x-sa-proxy-time": timestamp, "x-sa-body-sha256": digest,
+            "x-sa-proxy-signature": hmac.new(secret.encode(), message, "sha256").hexdigest(),
+            "content-type": "application/json",
+        }
+
+    for _ in range(30):
+        assert client.post(path, content=body, headers=proof("192.0.2.1")).status_code == 422
+    assert client.post(path, content=body, headers=proof("192.0.2.1")).status_code == 429
+    assert client.post(path, content=body, headers=proof("192.0.2.2")).status_code == 422
+    assert client.post(path, content=b"[]", headers=proof("192.0.2.2")).status_code == 403
+    assert client.post(path, content=body, headers=proof("192.0.2.2", signed_path="/api/affirm")).status_code == 403
+    assert client.post(path, content=body, headers=proof("192.0.2.2", int(time.time()) - 90)).status_code == 403
+    spoofed = {**proof("192.0.2.2"), "x-sa-client-ip": "192.0.2.3"}
+    assert client.post(path, content=body, headers=spoofed).status_code == 403
+    for index in range(31):
+        response = client.post(path, json={}, headers={"x-forwarded-for": f"192.0.2.{index}"})
+        assert response.status_code == (422 if index < 30 else 429)
+
+
+@pytest.mark.parametrize(
+    ("payload", "status"),
+    [
+        (b'{"data":{"attestations":[]}}', "available"),
+        (b'{"data":{"attestations":[]},"errors":[{"message":"failed"}]}', "unavailable"),
+        (b'{"data":{"attestations":null}}', "unavailable"),
+        (b'{"data":{"attestations":[{}]}}', "unavailable"),
+        (b'not json', "unavailable"),
+    ],
+)
+def test_legacy_availability(client, monkeypatch, payload, status):
+    import io
+    import main
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", lambda *args, **kwargs: io.BytesIO(payload))
+    assert client.get("/roll.json").json()["legacy_status"] == status
+    assert client.get("/roll").json()["legacy_status"] == status
+    assert client.get("/roll.json?include_legacy=false").json()["legacy_status"] == "excluded"

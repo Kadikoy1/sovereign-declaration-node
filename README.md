@@ -97,3 +97,39 @@ The attester key belongs only in a deployment secret store. Exceptions are reduc
 ## Deployment boundary
 
 This repository does not authorize deployment, DNS changes, mainnet schema registration, transactions, or spending. The separately deployed `sovereign-agents.org` source must be reconciled before any frontend deployment; do not replace it with `register.html`.
+
+
+## Recovery and gateway review
+
+The attester key should be dedicated to this service. Database rows serialize signing to
+one in-flight nonce per network and attester across replicas. The recovery sweep starts
+with the API and checks stale claims and pending work every minute. It persists each
+signed variant before broadcast. After ten minutes without a receipt, it can replace the
+transaction at the same nonce with higher fees, bounded by `EAS_MAX_FEE_GWEI` (default
+10). A finalized revert permits a fresh submission. An advanced finalized nonce without a
+matching receipt requires manual reconciliation. Older ambiguous broadcasts are also held
+for manual review. Apply `migrations/003_attestation_recovery.sql` where SQL migrations
+are managed separately from startup.
+
+Use the separate `ATTESTATION_RETRY_TOKEN` on the node for operator retries at
+`POST /api/admin/attestations/{affirmation_id}/retry`. The endpoint is outside the
+Netlify allowlist. Before releasing automatic recovery, audit existing ambiguous records
+against the chain and confirm that the configured RPC supports finalized receipts and
+nonce reads.
+
+For an isolated Netlify preview, publish `site/` via the repository's Netlify config.
+Point read-only rewrites in the preview's publish copy at the isolated node. Set
+`ATTESTATION_API_ORIGIN` in the preview's Netlify Functions environment to that node,
+and set a unique `GATEWAY_PROXY_SECRET` (at least 32 bytes) on the preview and its
+node. The edge signs the client address from Netlify's request context together with
+the timestamp, method, path and body hash. The origin uses its socket peer for
+unsigned requests. Keep proxy header rewriting disabled on the origin server.
+Configure `DISCOVERY_BASE_URL` for evidence links. Keep `PUBLIC_BASE_URL` stable
+for any already-issued signed challenges. Use mocked EAS or a disconnected signer and
+an isolated database throughout preview testing.
+
+Run `python -m pytest -q` and `node --test tests/test_edge.mjs` from the repository
+root. To run the Python suite against PostgreSQL, set `SOVEREIGN_TEST_DATABASE_URL`
+to a fresh, disposable loopback database named `sovereign_test` using the
+`postgresql+psycopg` dialect. Tests generate disposable signing identities and disable
+configured EAS credentials.

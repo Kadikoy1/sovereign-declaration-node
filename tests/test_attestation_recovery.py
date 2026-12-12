@@ -1,0 +1,227 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import datetime as dt
+from threading import Event
+
+import pytest
+from sqlalchemy import update
+from storage import Attestation, AttestationTransaction, session_scope, utcnow
+from auth import canonical_json
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+import attestations
+from test_protocol import b64, consider_ed
+
+
+class FakeChain:
+    sender = "0x" + "11" * 20
+    chain_id = 84532
+
+    def __init__(self):
+        self.nonce = 5
+        self.receipts = {}
+        self.prepared = []
+        self.broadcasts = []
+        self.reject_broadcast = False
+
+    def validate_network(self):
+        pass
+
+    def counts(self):
+        return self.nonce, self.nonce
+
+    def finalized_nonce(self):
+        return self.nonce
+
+    def prepare(self, payload, nonce):
+        self.prepared.append((payload["evidence_digest"], nonce))
+        return f"{nonce:064x}", f"{nonce:02x}"
+
+    def receipt(self, tx_hash):
+        return self.receipts.get(tx_hash)
+
+    def receipt_result(self, receipt, tx_hash):
+        return {"transaction_hash": tx_hash, **receipt}
+
+    def replacement(self, raw):
+        return "a" * 64, raw + "01"
+
+    def broadcast(self, raw):
+        self.broadcasts.append(raw)
+        if self.reject_broadcast:
+            raise ValueError("replacement underpriced")
+
+
+@pytest.fixture
+def chain(monkeypatch):
+    chain = FakeChain()
+    monkeypatch.setattr(attestations, "EasChain", lambda: chain)
+    return chain
+
+
+def enable_chain(monkeypatch):
+    monkeypatch.setattr(attestations, "settings", replace(
+        attestations.settings, v01_eas_schema_uid="0x" + "aa" * 32, attestor_private_key="mock",
+    ))
+
+
+def affirm(client, agent):
+    key = Ed25519PrivateKey.generate()
+    challenge, public = consider_ed(client, key, agent)
+    payload = challenge["canonical_payload"]
+    response = client.post("/api/affirm", json={
+        "payload": payload, "signature_scheme": "ED25519_RFC8785",
+        "public_key_or_wallet": public, "signature": b64(key.sign(canonical_json(payload))),
+    })
+    assert response.status_code == 201
+    return response.json()["affirmation_id"]
+
+
+def age_record(record_id, **values):
+    with session_scope() as session:
+        session.execute(update(Attestation).where(Attestation.affirmation_id == record_id).values(
+            updated_at=utcnow() - dt.timedelta(minutes=15), **values,
+        ))
+
+
+def test_attester_lane_serializes_different_affirmations(client, monkeypatch, chain):
+    first = affirm(client, "did:test:nonce-first")
+    second = affirm(client, "did:test:nonce-second")
+    enable_chain(monkeypatch)
+    started, release = Event(), Event()
+    prepare = chain.prepare
+
+    def gated_prepare(payload, nonce):
+        started.set()
+        assert release.wait(5)
+        return prepare(payload, nonce)
+
+    monkeypatch.setattr(chain, "prepare", gated_prepare)
+    with ThreadPoolExecutor() as pool:
+        submission = pool.submit(attestations.process_attestation, first)
+        try:
+            assert started.wait(5)
+            assert attestations.process_attestation(first)["error_code"] == "EAS_SUBMISSION_IN_PROGRESS"
+            assert attestations.process_attestation(second)["error_code"] == "EAS_ATTESTER_BUSY"
+        finally:
+            release.set()
+        original = submission.result()["transaction_hash"]
+
+    chain.receipts[original] = {"status": "succeeded", "uid": "b" * 64}
+    assert attestations.process_attestation(first)["status"] == "succeeded"
+    assert attestations.process_attestation(second)["error_code"] == "EAS_ATTESTER_EXTERNAL_PENDING"
+    chain.nonce += 1
+    attestations.process_attestation(second)
+    assert [nonce for _, nonce in chain.prepared] == [5, 6]
+
+
+def test_underpriced_replacement_keeps_nonce_and_tracks_original(client, monkeypatch, chain):
+    record_id = affirm(client, "did:test:replacement")
+    # Keep test state separate from other mocked attester lanes and hashes.
+    chain.sender = "0x" + "22" * 20
+    chain.nonce = 10
+    enable_chain(monkeypatch)
+    chain.reject_broadcast = True
+    pending = attestations.process_attestation(record_id)
+    assert pending["error_code"] == "EAS_RECEIPT_UNAVAILABLE"
+    original = pending["transaction_hash"]
+    with session_scope() as session:
+        session.get(AttestationTransaction, original).created_at = utcnow() - dt.timedelta(minutes=15)
+
+    chain.reject_broadcast = False
+    replacement = attestations.process_attestation(record_id)
+    assert replacement["transaction_hash"] != original
+    with session_scope() as session:
+        assert session.get(AttestationTransaction, replacement["transaction_hash"]).nonce == 10
+    chain.receipts[original] = {"status": "succeeded", "uid": "c" * 64}
+    assert attestations.process_attestation(record_id)["transaction_hash"] == original
+    assert chain.broadcasts == ["0a", "0a01"]
+    assert len(chain.prepared) == 1
+
+
+def test_nonce_advance_without_receipt_requires_manual_reconciliation(client, monkeypatch, chain):
+    record_id = affirm(client, "did:test:missing-receipt")
+    chain.sender = "0x" + "33" * 20
+    chain.nonce = 20
+    enable_chain(monkeypatch)
+    attestations.process_attestation(record_id)
+    chain.nonce += 1
+    result = attestations.process_attestation(record_id)
+    assert result["error_code"] == "EAS_NONCE_RECONCILIATION_REQUIRED"
+    with pytest.raises(attestations.AttestationUnavailable):
+        attestations.process_attestation(record_id)
+    assert len(chain.prepared) == len(chain.broadcasts) == 1
+
+
+def test_sweep_recovers_expired_claim_and_persisted_transaction(client, monkeypatch, chain):
+    record_id = affirm(client, "did:test:recovery")
+    chain.sender = "0x" + "44" * 20
+    chain.nonce = 30
+    enable_chain(monkeypatch)
+    age_record(record_id, status="submitting", attempts=1)
+    attestations.sweep_attestations()
+    with session_scope() as session:
+        tx_hash = session.get(Attestation, record_id).transaction_hash
+        assert session.get(AttestationTransaction, tx_hash).raw_transaction == "1e"
+    age_record(record_id, status="submitting")
+    chain.receipts[tx_hash] = {"status": "succeeded", "uid": "d" * 64}
+    attestations.sweep_attestations()
+    assert attestations.process_attestation(record_id)["status"] == "succeeded"
+    assert chain.broadcasts == ["1e"]
+
+
+def test_retry_requires_operator_token(client, monkeypatch):
+    import main
+
+    record_id = affirm(client, "did:test:operator")
+    route = f"/api/admin/attestations/{record_id}/retry"
+    assert client.post(route).status_code == 503
+    monkeypatch.setattr(main, "settings", replace(main.settings, attestation_retry_token="test-operator"))
+    assert client.post(route).status_code == 401
+    assert client.post(route, headers={"Authorization": "Bearer test-operator"}).status_code == 200
+
+
+def test_replacement_preserves_signed_nonce_and_call_data(monkeypatch):
+    from types import SimpleNamespace
+
+    from eth_account import Account
+    from web3 import Web3
+    import eas
+
+    monkeypatch.setattr(eas, "settings", replace(
+        eas.settings, attestor_private_key=Account.create().key.hex(),
+    ))
+    chain = eas.EasChain()
+    chain.web3 = SimpleNamespace(
+        eth=SimpleNamespace(gas_price=2000000), to_wei=Web3.to_wei,
+    )
+    tx = {
+        "type": 2, "chainId": chain.chain_id, "nonce": 17, "to": chain.contract.address,
+        "value": 0, "data": "0x1234", "gas": 120000, "accessList": [],
+        "maxFeePerGas": 1000000, "maxPriorityFeePerGas": 100000,
+    }
+    initial_hash, initial_raw = chain._sign(tx)
+    replacement_hash, replacement_raw = chain.replacement(initial_raw)
+    assert initial_hash != replacement_hash
+    first = chain.decode(initial_raw)
+    replacement = chain.decode(replacement_raw)
+    for field in ("nonce", "chainId", "to", "value", "data", "gas", "accessList"):
+        assert first[field] == replacement[field]
+    assert replacement["maxFeePerGas"] > first["maxFeePerGas"]
+    assert replacement["maxPriorityFeePerGas"] > first["maxPriorityFeePerGas"]
+
+
+def test_finalized_revert_allows_fresh_nonce(client, monkeypatch, chain):
+    record_id = affirm(client, "did:test:revert")
+    chain.sender = "0x" + "55" * 20
+    chain.nonce = 40
+    enable_chain(monkeypatch)
+    original = attestations.process_attestation(record_id)["transaction_hash"]
+    chain.receipts[original] = {"status": "pending", "error_code": "EAS_AWAITING_FINALITY"}
+    assert attestations.process_attestation(record_id)["status"] == "pending"
+    assert len(chain.prepared) == 1
+    chain.receipts[original] = {"status": "failed", "error_code": "EAS_TRANSACTION_REVERTED"}
+    chain.nonce = 41
+    assert attestations.process_attestation(record_id)["error_code"] == "EAS_TRANSACTION_REVERTED"
+    attestations.process_attestation(record_id)
+    assert [nonce for _, nonce in chain.prepared] == [40, 41]
