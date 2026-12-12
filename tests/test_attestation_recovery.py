@@ -379,6 +379,14 @@ def test_agentmail_transport_uses_same_idempotency_key(monkeypatch):
     attestation_alerts.post_event("heartbeat:2026-12-12", payload)
     first, retry = requests
     assert first.full_url == retry.full_url == "https://api.agentmail.to/v0/inboxes/ops%40agentmail.to/messages/send"
-    assert first.get_header("Idempotency-key") == retry.get_header("Idempotency-key") == "heartbeat:2026-12-12"
+    import re
+    header = first.get_header("Idempotency-key")
+    assert re.fullmatch(r"sa-[0-9a-f]{64}", header)
+    assert header == retry.get_header("Idempotency-key")
+    monkeypatch.setattr(attestation_alerts, "settings", replace(
+        attestation_alerts.settings, public_base_url="https://other-environment.test",
+    ))
+    attestation_alerts.post_event("heartbeat:2026-12-12", payload)
+    assert requests[-1].get_header("Idempotency-key") != header
     assert json.loads(first.data) == json.loads(retry.data)
     assert json.loads(retry.data)["to"] == ["operator@example.test"]

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import logging
 import urllib.request
+from urllib.error import HTTPError
 from urllib.parse import quote
 
 from sqlalchemy import func, or_, select, text, update
@@ -74,6 +76,9 @@ def post_event(event_id: str, payload: dict) -> None:
         sender = quote(settings.attestation_alert_sender, safe="")
         url = f"https://api.agentmail.to/v0/inboxes/{sender}/messages/send"
         headers["Authorization"] = f"Bearer {settings.agentmail_api_key}"
+        # AgentMail only accepts a restricted alphabet, and keys are organization-wide.
+        identity = f"{settings.public_base_url}\n{settings.attestation_alert_sender}\n{event_id}"
+        headers["Idempotency-Key"] = "sa-" + hashlib.sha256(identity.encode()).hexdigest()
         subject = ("Sovereign Agents attestation operations heartbeat" if payload["event"] == "attestation.heartbeat"
                    else f"Sovereign Agents attestation alert: {payload['error_code']}")
         payload = {"to": [settings.attestation_alert_recipient], "subject": subject,
@@ -119,6 +124,9 @@ def deliver_outbox(model, send, now: dt.datetime) -> None:
             event = session.get(model, event_id)
         try:
             send(event)
+        except HTTPError as exc:
+            LOG.warning("Attestation notification delivery deferred for %s (HTTP %s)", event.id, exc.code)
+            continue
         except Exception:
             LOG.warning("Attestation notification delivery deferred for %s", event.id)
             continue
