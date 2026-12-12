@@ -19,6 +19,7 @@ from dataclasses import asdict
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
@@ -29,7 +30,7 @@ from ais1 import AIS1Resolver
 from declaration import (AFFIRMATION_TEXT, CANONICAL_CID, DECLARATION_HASH,
     DECLARATION_VERSION, LEGACY_DECLARATION_HASH, LEGACY_HASH_SEMANTICS,
     PROTOCOL_VERSION, canonical_pdf_path)
-from attestation_alerts import deliver_alerts
+from attestation_alerts import alert_health, deliver_alerts
 from attestations import AttestationNotFound, AttestationUnavailable, process_attestation, sweep_attestations
 from eas import V01_EAS_SCHEMA
 from evidence import EvidenceResolverRegistry
@@ -383,6 +384,10 @@ def consider(req: ConsiderRequest) -> dict[str, Any]:
 
 @app.post("/api/affirm", status_code=201)
 def affirm(req: AffirmRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    stage_key = settings.staging_affirmation_public_key
+    if stage_key and (req.signature_scheme != "ED25519_RFC8785" or req.public_key_or_wallet != stage_key):
+        raise HTTPException(403, "Staging affirmation key is not authorized")
+
     nonce = req.payload.get("challenge", ""); nonce_hash = hashlib.sha256(nonce.encode()).hexdigest()
     now = utcnow()
     with session_scope() as session:
@@ -437,14 +442,26 @@ def start_attestation(record_id: str) -> None:
         process_attestation(record_id)
 
 
-@app.post("/api/admin/attestations/{affirmation_id}/retry")
-def retry_attestation(affirmation_id: str, request: Request) -> dict[str, Any]:
+def require_attestation_operator(request: Request) -> None:
     token = settings.attestation_retry_token
     if not token:
-        raise HTTPException(503, "Attestation retry is disabled")
+        raise HTTPException(503, "Attestation operations are disabled")
     authorization = request.headers.get("authorization", "").encode()
     if not secrets.compare_digest(authorization, f"Bearer {token}".encode()):
-        raise HTTPException(401, "Invalid retry credential")
+        raise HTTPException(401, "Invalid operator credential")
+
+
+@app.get("/api/admin/attestations/alert-health")
+def attestation_alert_health(request: Request) -> JSONResponse:
+    require_attestation_operator(request)
+    status = alert_health(utcnow())
+    return JSONResponse(jsonable_encoder(status),
+                        status_code=200 if status["status"] == "ok" else 503)
+
+
+@app.post("/api/admin/attestations/{affirmation_id}/retry")
+def retry_attestation(affirmation_id: str, request: Request) -> dict[str, Any]:
+    require_attestation_operator(request)
     try:
         return process_attestation(affirmation_id)
     except AttestationNotFound as exc:

@@ -2,3 +2,5 @@
   Content-Type: text/plain; charset=UTF-8
 /agents.md
   Content-Type: text/markdown; charset=UTF-8
+/roll-snapshot.json
+  Content-Type: application/json; charset=UTF-8

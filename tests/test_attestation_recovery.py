@@ -284,6 +284,101 @@ def test_fee_cap_alert_is_durable_and_delivered_once(client, monkeypatch, chain)
             successes.append(alert.id)
 
     monkeypatch.setattr(attestation_alerts, "send_alert", relay)
+    monkeypatch.setattr(attestation_alerts, "send_heartbeat", lambda beat: None)
     attestation_alerts.deliver_alerts()
     attestation_alerts.deliver_alerts()
     assert successes == [alert_id]
+
+
+def test_unresolved_alert_uses_age_and_is_deduplicated(client, monkeypatch):
+    import attestation_alerts
+    from storage import Affirmation, AttestationAlert
+
+    old = affirm(client, "did:test:overdue")
+    young = affirm(client, "did:test:not-yet-overdue")
+    done = affirm(client, "did:test:old-succeeded")
+    now = utcnow()
+    with session_scope() as session:
+        for identifier in (old, done):
+            session.get(Affirmation, identifier).affirmed_at = now - dt.timedelta(hours=3)
+        session.get(Attestation, done).status = "succeeded"
+    for _ in range(2):
+        attestation_alerts.enqueue_overdue_attestations(now)
+    with session_scope() as session:
+        suffix = attestation_alerts.OVERDUE
+        assert session.get(AttestationAlert, f"{old}:{suffix}")
+        assert not session.get(AttestationAlert, f"{young}:{suffix}")
+        assert not session.get(AttestationAlert, f"{done}:{suffix}")
+
+
+def test_heartbeat_detects_missed_delivery_and_retries(client, monkeypatch):
+    import attestation_alerts
+    import main
+
+    now = utcnow().replace(hour=3, minute=0, second=0, microsecond=0) - dt.timedelta(days=5)
+    monkeypatch.setattr(attestation_alerts, "utcnow", lambda: now)
+    monkeypatch.setattr(main, "utcnow", lambda: now)
+    monkeypatch.setattr(main, "settings", replace(main.settings, attestation_retry_token="op"))
+    monkeypatch.setattr(attestation_alerts, "settings", replace(
+        attestation_alerts.settings, attestation_alert_url="https://alerts.example/health",
+    ))
+    sent = []
+    def heartbeat(event):
+        sent.append(event.id)
+        if len(sent) == 1:
+            raise OSError("temporary failure")
+
+    monkeypatch.setattr(attestation_alerts, "send_heartbeat", heartbeat)
+    monkeypatch.setattr(attestation_alerts, "send_alert", lambda event: None)
+    headers = {"Authorization": "Bearer op"}
+    path = "/api/admin/attestations/alert-health"
+    assert client.get(path).status_code == 401
+    attestation_alerts.deliver_alerts()
+    assert client.get(path, headers=headers).status_code == 503
+    attestation_alerts.deliver_alerts()
+    assert len(sent) == 1
+    now += dt.timedelta(minutes=11)
+    attestation_alerts.deliver_alerts()
+    response = client.get(path, headers=headers)
+    assert response.status_code == 200 and response.json()["status"] == "ok"
+    assert sent[0] == sent[1]
+    now += dt.timedelta(days=1)
+    assert client.get(path, headers=headers).status_code == 503
+
+
+def test_agentmail_transport_uses_same_idempotency_key(monkeypatch):
+    import json
+    import attestation_alerts
+
+    monkeypatch.setattr(attestation_alerts, "settings", replace(
+        attestation_alerts.settings, agentmail_api_key="test-key",
+        attestation_alert_sender="ops@agentmail.to", attestation_alert_recipient="operator@example.test",
+    ))
+    requests = []
+
+    class Receiver:
+        status = 200
+
+        def open(self, request, timeout):
+            requests.append(request)
+            if len(requests) == 1:
+                raise OSError("receiver temporarily unavailable")
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    receiver = Receiver()
+    monkeypatch.setattr(attestation_alerts.urllib.request, "build_opener", lambda *_: receiver)
+    payload = {"event": "attestation.heartbeat", "network": "base-sepolia"}
+    with pytest.raises(OSError):
+        attestation_alerts.post_event("heartbeat:2026-12-12", payload)
+    attestation_alerts.post_event("heartbeat:2026-12-12", payload)
+    first, retry = requests
+    assert first.full_url == retry.full_url == "https://api.agentmail.to/v0/inboxes/ops%40agentmail.to/messages/send"
+    assert first.get_header("Idempotency-key") == retry.get_header("Idempotency-key") == "heartbeat:2026-12-12"
+    assert json.loads(first.data) == json.loads(retry.data)
+    assert json.loads(retry.data)["to"] == ["operator@example.test"]

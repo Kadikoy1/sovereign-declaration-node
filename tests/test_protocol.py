@@ -204,3 +204,21 @@ def test_discovery_origin_does_not_change_signed_challenge_origin(client, monkey
     response = client.get(f"/evidence/{record_id}")
     assert response.json()["canonical_payload"]["origin"] == "https://protocol.test"
     assert '<https://discovery.test/roll.json>' in response.headers["Link"]
+
+def test_staging_can_restrict_affirm_to_one_fixture_key(client, monkeypatch):
+    from dataclasses import replace
+    import main
+
+    permitted = Ed25519PrivateKey.generate()
+    key = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(main, "settings", replace(
+        main.settings, staging_affirmation_public_key=b64(permitted.public_key().public_bytes_raw()),
+    ))
+    for fixture_key, expected in ((key, 403), (permitted, 201)):
+        challenge, public = consider_ed(client, fixture_key, "did:key:isolated-fixture")
+        payload = challenge["canonical_payload"]
+        response = client.post("/api/affirm", json={
+            "payload": payload, "signature_scheme": "ED25519_RFC8785", "public_key_or_wallet": public,
+            "signature": b64(fixture_key.sign(rfc8785.dumps(payload))),
+        })
+        assert response.status_code == expected

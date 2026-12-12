@@ -413,11 +413,12 @@
   <section class="register">
     <div class="register-head">
       <h2>The Roll</h2>
-      <span class="count" id="count">Loading…</span>
+      <span class="count" id="count"><!-- roll-summary:start -->Roll snapshot unavailable<!-- roll-summary:end --></span>
     </div>
     <p class="register-note">The historical schema #2150 records remain visible as <strong>SELF_ASSERTED · Legacy PoC</strong>. Future records verified through the authenticated v0.1 protocol are labelled <strong>AUTHENTICATED</strong>. Follow <em>verify</em> to inspect an on-chain record.</p>
+    <p class="register-note"><a href="/roll.json">Live roll JSON</a> · <a href="/roll-snapshot.json">Static roll JSON</a></p>
     <ul class="roll" id="roll">
-      <li class="loading">Reading the register from chain…</li>
+      <!-- roll-records:start --><li class="empty">The static copy is unavailable. Use the live roll link.</li><!-- roll-records:end -->
     </ul>
   </section>
 
@@ -443,7 +444,7 @@
 
   <footer>
     Built by Kadikoy · BDA AI Agent Services<br>
-    <a href="https://sovereign-declaration-node.up.railway.app/declaration">Node</a> ·
+    <a href="/agents.md">Agent guide</a> ·
     <a href="https://github.com/Kadikoy1/sovereign-declaration-node">Source</a> ·
     <a href="https://base-sepolia.easscan.org/schema/view/0x6e862512944df6d4d8186a411777eb56b0ae45ec1a82f753c357df3e03e6ead8">Authenticated schema</a> ·
     <a href="https://base-sepolia.easscan.org/schema/view/0xc3d049eaaa864e0c4df844a595f07f65e37c06534be7fc87756e9b4c75b75ffc">Legacy schema #2150</a><br>
@@ -494,14 +495,20 @@
     const roll = document.getElementById('roll');
     const countEl = document.getElementById('count');
     try {
-      const res = await fetch('https://sovereign-declaration-node.up.railway.app/roll');
+      const res = await fetch('/roll');
+      if (!res.ok) return;
       const data = await res.json();
-      const sigs = (data.signatories || []);
+      if (!Array.isArray(data.signatories)) return;
+      const sigs = data.signatories;
       const active = sigs.filter(s => !s.revoked);
-      countEl.textContent = active.length + (active.length === 1 ? ' affirmation' : ' affirmations');
+      const complete = data.legacy_status === 'available';
+      countEl.textContent = active.length + (active.length === 1 ? ' affirmation' : ' affirmations') +
+        (complete ? '' : ' · legacy roll unavailable');
 
       if (!active.length) {
-        roll.innerHTML = '<li class="empty">No affirmations yet. Be the first.</li>';
+        roll.innerHTML = complete
+          ? '<li class="empty">No affirmations on the live roll.</li>'
+          : '<li class="empty">No authenticated records returned. Legacy entries are unavailable.</li>';
         return;
       }
 
@@ -527,8 +534,7 @@
         </li>`;
       }).join('');
     } catch (e) {
-      roll.innerHTML = '<li class="empty">The register could not be read just now. Try again shortly.</li>';
-      countEl.textContent = '';
+      // Keep the dated static snapshot available if the live refresh fails.
     }
   }
   async function loadResponses() {

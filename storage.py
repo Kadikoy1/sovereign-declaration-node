@@ -119,6 +119,14 @@ class AttestationAlert(Base):
     delivered_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class AttestationHeartbeat(Base):
+    __tablename__ = "attestation_heartbeats"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_attempt: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    delivered_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class EvidenceSnapshot(Base):
     __tablename__ = "evidence_snapshots"
     __table_args__ = (UniqueConstraint("affirmation_id", "evidence_digest", name="uq_affirmation_evidence"),)
