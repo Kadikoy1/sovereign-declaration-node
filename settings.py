@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 def _origins() -> tuple[str, ...]:
@@ -13,6 +14,7 @@ def _origins() -> tuple[str, ...]:
 class Settings:
     database_url: str = os.getenv("DATABASE_URL", "sqlite:///./sovereign_agents.db")
     public_base_url: str = os.getenv("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+    discovery_base_url: str = os.getenv("DISCOVERY_BASE_URL", "").rstrip("/")
     cors_origins: tuple[str, ...] = _origins()
     challenge_ttl_seconds: int = int(os.getenv("CHALLENGE_TTL_SECONDS", "300"))
     max_request_bytes: int = int(os.getenv("MAX_REQUEST_BYTES", "65536"))
@@ -26,6 +28,15 @@ class Settings:
     base_rpc_url: str = os.getenv("BASE_RPC_URL", os.getenv("BASE_SEPOLIA_RPC", "https://sepolia.base.org"))
     eas_graphql: str = os.getenv("EAS_GRAPHQL", "https://base-sepolia.easscan.org/graphql")
     eas_explorer: str = os.getenv("EAS_EXPLORER", "https://base-sepolia.easscan.org")
+    eas_max_fee_gwei: int = int(os.getenv("EAS_MAX_FEE_GWEI", "10"))
+    agentmail_api_key: str = os.getenv("AGENTMAIL_API_KEY", "")
+    attestation_alert_sender: str = os.getenv("ATTESTATION_ALERT_SENDER", "")
+    attestation_alert_recipient: str = os.getenv("ATTESTATION_ALERT_RECIPIENT", "")
+    attestation_alert_url: str = os.getenv("ATTESTATION_ALERT_URL", "")
+    attestation_alert_token: str = os.getenv("ATTESTATION_ALERT_TOKEN", "")
+    gateway_proxy_secret: str = os.getenv("GATEWAY_PROXY_SECRET", "")
+    attestation_retry_token: str = os.getenv("ATTESTATION_RETRY_TOKEN", "")
+    staging_affirmation_public_key: str = os.getenv("STAGING_AFFIRMATION_PUBLIC_KEY", "")
     attestor_private_key: str = os.getenv("ATTESTOR_PRIVATE_KEY", "")
     ais1_registry_url: str = os.getenv("AIS1_REGISTRY_URL", "https://ais-1.org/registry.json")
     ais1_base_rpc_url: str = os.getenv("AIS1_BASE_RPC_URL", "https://mainnet.base.org")
@@ -33,11 +44,30 @@ class Settings:
         host.strip().lower() for host in os.getenv("AIS1_TRUSTED_HOSTS", "ais-1.org").split(",") if host.strip()
     )
 
+    @property
+    def agentmail_configured(self) -> bool:
+        return bool(self.agentmail_api_key and self.attestation_alert_sender and self.attestation_alert_recipient)
+
+    @property
+    def alert_delivery_configured(self) -> bool:
+        return bool(self.attestation_alert_url or self.agentmail_configured)
+
     def validate(self) -> None:
         if not 30 <= self.challenge_ttl_seconds <= 900:
             raise ValueError("CHALLENGE_TTL_SECONDS must be between 30 and 900")
         if self.database_url.startswith("postgres://"):
             raise ValueError("Use postgresql+psycopg:// for DATABASE_URL")
+        for address in (self.attestation_alert_sender, self.attestation_alert_recipient):
+            if address and (address.count("@") != 1 or any(char.isspace() for char in address)):
+                raise ValueError("Invalid attestation alert email address")
+        if self.attestation_alert_url:
+            target = urlsplit(self.attestation_alert_url)
+            if target.scheme != "https" or not target.hostname or target.username or target.password or target.fragment:
+                raise ValueError("ATTESTATION_ALERT_URL must be a credential-free HTTPS webhook URL")
+        if self.eas_max_fee_gwei <= 0:
+            raise ValueError("EAS_MAX_FEE_GWEI must be positive")
+        if self.gateway_proxy_secret and len(self.gateway_proxy_secret.encode()) < 32:
+            raise ValueError("GATEWAY_PROXY_SECRET must be at least 32 bytes")
         if "*" in self.cors_origins:
             raise ValueError("Wildcard CORS is not permitted")
 

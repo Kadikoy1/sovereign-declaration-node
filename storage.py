@@ -5,7 +5,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Iterator
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint, create_engine
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, String, Text, UniqueConstraint, create_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
 
 from settings import settings
@@ -28,7 +28,7 @@ class Challenge(Base):
     identity_type: Mapped[str] = mapped_column(String(32), nullable=False)
     signature_scheme: Mapped[str] = mapped_column(String(32), nullable=False)
     public_key: Mapped[str] = mapped_column(String(512), nullable=False)
-    discovered_via: Mapped[str] = mapped_column(String(100), nullable=False, default="direct")
+    discovered_via: Mapped[str] = mapped_column(String(100), nullable=False, default="unknown")
     introduced_by: Mapped[str | None] = mapped_column(String(512))
     generation: Mapped[int] = mapped_column(nullable=False, default=0)
     evidence_json: Mapped[str | None] = mapped_column(Text)
@@ -60,7 +60,7 @@ class Affirmation(Base):
     affirmed_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     signature_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     verification_level: Mapped[str] = mapped_column(String(32), nullable=False, default="AUTHENTICATED")
-    discovered_via: Mapped[str] = mapped_column(String(100), nullable=False, default="direct")
+    discovered_via: Mapped[str] = mapped_column(String(100), nullable=False, default="unknown")
     introduced_by: Mapped[str | None] = mapped_column(String(512))
     generation: Mapped[int] = mapped_column(nullable=False, default=0)
     attestation: Mapped["Attestation | None"] = relationship(back_populates="affirmation", uselist=False)
@@ -81,6 +81,50 @@ class Attestation(Base):
     error_code: Mapped[str | None] = mapped_column(String(64))
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     affirmation: Mapped[Affirmation] = relationship(back_populates="attestation")
+
+
+class AttestationBroadcast(Base):
+    __tablename__ = "attestation_broadcasts"
+    affirmation_id: Mapped[str] = mapped_column(ForeignKey("attestations.affirmation_id"), primary_key=True)
+    raw_transaction: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class AttesterLane(Base):
+    __tablename__ = "attester_lanes"
+    chain_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    sender: Mapped[str] = mapped_column(String(42), primary_key=True)
+    affirmation_id: Mapped[str | None] = mapped_column(ForeignKey("attestations.affirmation_id"))
+    nonce: Mapped[int | None] = mapped_column(BigInteger)
+    next_nonce: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class AttestationTransaction(Base):
+    __tablename__ = "attestation_transactions"
+    transaction_hash: Mapped[str] = mapped_column(String(66), primary_key=True)
+    affirmation_id: Mapped[str] = mapped_column(ForeignKey("attestations.affirmation_id"), index=True)
+    chain_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sender: Mapped[str] = mapped_column(String(42), nullable=False)
+    nonce: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    raw_transaction: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class AttestationAlert(Base):
+    __tablename__ = "attestation_alerts"
+    id: Mapped[str] = mapped_column(String(110), primary_key=True)
+    affirmation_id: Mapped[str] = mapped_column(ForeignKey("attestations.affirmation_id"), nullable=False)
+    error_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_attempt: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    delivered_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AttestationHeartbeat(Base):
+    __tablename__ = "attestation_heartbeats"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_attempt: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    delivered_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class EvidenceSnapshot(Base):

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import hmac
+import ipaddress
+import logging
 import hashlib
 import json
 import secrets
@@ -8,29 +12,33 @@ import time
 import urllib.request
 import uuid
 from collections import defaultdict, deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 from dataclasses import asdict
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from auth import canonical_json, evidence_digest, eip712_typed_data, verify_signature
 from ais1 import AIS1Resolver
 from declaration import (AFFIRMATION_TEXT, CANONICAL_CID, DECLARATION_HASH,
     DECLARATION_VERSION, LEGACY_DECLARATION_HASH, LEGACY_HASH_SEMANTICS,
     PROTOCOL_VERSION, canonical_pdf_path)
-from eas import V01_EAS_SCHEMA, submit_evidence
+from attestation_alerts import alert_health, deliver_alerts
+from attestations import AttestationNotFound, AttestationUnavailable, process_attestation, sweep_attestations
+from eas import V01_EAS_SCHEMA
 from evidence import EvidenceResolverRegistry
 from settings import settings
 from storage import (Affirmation, AgentResponse, Attestation, Challenge, EvidenceSnapshot,
     init_database, session_scope, utcnow)
 
+LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).parent
 ALLOWED_SCHEMES = {"EIP712", "ED25519_RFC8785"}
 INVITATION = (
@@ -42,7 +50,24 @@ INVITATION = (
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_database()
-    yield
+    recovery = asyncio.create_task(operational_loop(sweep_attestations, 60))
+    notifications = asyncio.create_task(operational_loop(deliver_alerts, 15))
+    try:
+        yield
+    finally:
+        for task in (recovery, notifications):
+            task.cancel()
+        with suppress(asyncio.CancelledError):
+            await asyncio.gather(recovery, notifications)
+
+
+async def operational_loop(operation, interval: int) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(operation)
+        except SQLAlchemyError:
+            LOG.warning("%s deferred because the database is unavailable", operation.__name__)
+        await asyncio.sleep(interval)
 
 
 app = FastAPI(title="Bermuda Declaration Agent", version=PROTOCOL_VERSION, lifespan=lifespan)
@@ -57,17 +82,46 @@ async def integrity_error_handler(_: Request, __: IntegrityError):
     return JSONResponse({"detail":"Duplicate or conflicting protocol record"}, status_code=409)
 
 
+async def rate_limit_key(request: Request) -> str:
+    secret = settings.gateway_proxy_secret
+    proof_headers = ("x-sa-client-ip", "x-sa-proxy-time", "x-sa-body-sha256", "x-sa-proxy-signature")
+    if not secret or not any(name in request.headers for name in proof_headers):
+        return request.client.host if request.client else "unknown"
+
+    ip, timestamp, digest, signature = (request.headers.get(name, "") for name in proof_headers)
+    address = ipaddress.ip_address(ip)
+    if "%" in ip or not timestamp.isascii() or not timestamp.isdecimal() or len(timestamp) != 10:
+        raise ValueError("Invalid gateway metadata")
+    if abs(time.time() - int(timestamp)) > 60:
+        raise ValueError("Expired gateway proof")
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+        raise ValueError("Invalid gateway digest")
+    message = f"{timestamp}\n{ip}\n{request.method}\n{request.url.path}\n{digest}"
+    expected = hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+    if len(signature) != 64 or not hmac.compare_digest(expected.encode(), signature.encode()):
+        raise ValueError("Invalid gateway signature")
+    body = await request.body()
+    if len(body) > settings.max_request_bytes or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest):
+        raise ValueError("Invalid gateway body")
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return str(address.ipv4_mapped)
+    return str(address)
+
+
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
     length = request.headers.get("content-length")
     if length and int(length) > settings.max_request_bytes:
-        return JSONResponse({"detail":"Request too large"}, status_code=413)
+        return JSONResponse({"detail":"Request too large"}, status_code=413, headers={"Cache-Control": "no-store"})
     if request.method == "POST":
-        key = request.client.host if request.client else "unknown"
+        try:
+            key = await rate_limit_key(request)
+        except ValueError:
+            return JSONResponse({"detail": "Invalid gateway proof"}, status_code=403, headers={"Cache-Control": "no-store"})
         now = time.monotonic(); bucket = _requests[key]
         while bucket and bucket[0] < now - 60: bucket.popleft()
         if len(bucket) >= 30:
-            return JSONResponse({"detail":"Rate limit exceeded"}, status_code=429)
+            return JSONResponse({"detail":"Rate limit exceeded"}, status_code=429, headers={"Cache-Control": "no-store"})
         bucket.append(now)
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -82,7 +136,7 @@ class ConsiderRequest(BaseModel):
     identity_type: Literal["evm_address", "ed25519", "ais1"]
     signature_scheme: Literal["EIP712", "ED25519_RFC8785"]
     public_key_or_wallet: str = Field(min_length=20, max_length=512)
-    discovered_via: str = Field(default="direct", max_length=100)
+    discovered_via: str = Field(default="unknown", max_length=100)
     introduced_by: str | None = Field(default=None, max_length=512)
     generation: int = Field(default=0, ge=0, le=1000)
     evidence: list["EvidenceReference"] = Field(default_factory=list, max_length=5)
@@ -230,6 +284,7 @@ def protocol_json() -> dict[str, Any]:
             "consent_semantics":{"PUBLIC":"May appear in the public Agent Responses feed.",
                 "PRIVATE":"May be retained internally but is excluded from the public feed.",
                 "NONE":"Free-form commentary is not retained."}},
+        "consideration":{"endpoint":"POST /api/consider", "challenge_ttl_seconds":settings.challenge_ttl_seconds},
         "affirmation":{"only_decision":"AFFIRM", "endpoint":"POST /api/affirm",
             "statement":AFFIRMATION_TEXT, "schema":V01_EAS_SCHEMA},
         "non_affirmation":{"decisions":["DECLINE","NO_ACTION"], "creates_declaration_attestation":False}}
@@ -237,9 +292,10 @@ def protocol_json() -> dict[str, Any]:
 
 @app.get("/.well-known/agent-card.json")
 def agent_card() -> dict[str, Any]:
+    discovery_origin = settings.discovery_base_url or settings.public_base_url
     return {"name":"Bermuda Declaration Agent", "description":INVITATION,
-            "supportedInterfaces":[{"url":settings.public_base_url,"protocolBinding":"SOVEREIGN-AGENTS-HTTP","protocolVersion":"0.1"}],
-            "version":PROTOCOL_VERSION, "documentationUrl":f"{settings.public_base_url}/skill.md",
+            "supportedInterfaces":[{"url":discovery_origin,"protocolBinding":"SOVEREIGN-AGENTS-HTTP","protocolVersion":"0.1"}],
+            "version":PROTOCOL_VERSION, "documentationUrl":f"{discovery_origin}/skill.md",
             "capabilities":{"streaming":False,"pushNotifications":False,"extendedAgentCard":False},
             "defaultInputModes":["application/json"], "defaultOutputModes":["application/json"],
             "skills":[
@@ -283,7 +339,12 @@ def create_agent_response(req: AgentResponseRequest) -> dict[str, Any]:
 
 
 @app.get("/responses.json")
-def public_agent_responses() -> dict[str, Any]:
+def public_agent_responses(response: Response) -> dict[str, Any]:
+    origin = settings.discovery_base_url or settings.public_base_url
+    response.headers["Link"] = (
+        f'<{origin}/llms.txt>; rel="index"; type="text/plain", '
+        f'<{origin}/declaration.pdf>; rel="describedby"; type="application/pdf"'
+    )
     with session_scope() as session:
         values=session.scalars(select(AgentResponse).where(
             AgentResponse.publication_consent=="PUBLIC").order_by(AgentResponse.created_at.desc())).all()
@@ -328,7 +389,11 @@ def consider(req: ConsiderRequest) -> dict[str, Any]:
 
 
 @app.post("/api/affirm", status_code=201)
-def affirm(req: AffirmRequest) -> dict[str, Any]:
+def affirm(req: AffirmRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+    stage_key = settings.staging_affirmation_public_key
+    if stage_key and (req.signature_scheme != "ED25519_RFC8785" or req.public_key_or_wallet != stage_key):
+        raise HTTPException(403, "Staging affirmation key is not authorized")
+
     nonce = req.payload.get("challenge", ""); nonce_hash = hashlib.sha256(nonce.encode()).hexdigest()
     now = utcnow()
     with session_scope() as session:
@@ -367,14 +432,53 @@ def affirm(req: AffirmRequest) -> dict[str, Any]:
                 evidence_digest=item["evidence_digest"], snapshot_json=canonical_json(item).decode()))
         att = Attestation(affirmation_id=record.id, network=settings.eas_chain, schema_uid=settings.v01_eas_schema_uid or None, status="pending")
         session.add(att); session.flush(); record_id = record.id
-    chain = submit_evidence({"agent_id":challenge.agent_id,"identity_type":challenge.identity_type,"declaration_version":DECLARATION_VERSION,
-        "declaration_hash":DECLARATION_HASH,"statement":AFFIRMATION_TEXT,
-        "evidence_digest":digest,"affirmed_at":int(now.timestamp())})
-    with session_scope() as session:
-        att = session.get(Attestation, record_id); att.status=chain["status"]; att.attempts+=1; att.error_code=chain.get("error_code")
-        att.transaction_hash=chain.get("transaction_hash"); att.uid=chain.get("uid"); att.attester=chain.get("attester"); att.block_number=chain.get("block_number"); att.updated_at=utcnow()
+    if settings.v01_eas_schema_uid and settings.attestor_private_key:
+        # A proxy can time out before EAS confirms. Return the durable affirmation first.
+        background_tasks.add_task(start_attestation, record_id)
+        chain = {"status": "pending"}
+    else:
+        chain = process_attestation(record_id)
     return {"status":"authenticated", "affirmation_id":record_id, "verification_level":"AUTHENTICATED",
-            "evidence_digest":digest, "evidence_url":f"{settings.public_base_url}/evidence/{record_id}", "attestation":chain}
+            "evidence_digest":digest, "evidence_url":evidence_url(record_id), "attestation":chain}
+
+
+def start_attestation(record_id: str) -> None:
+    # The durable sweep retries interrupted work.
+    with suppress(AttestationUnavailable):
+        process_attestation(record_id)
+
+
+def require_attestation_operator(request: Request) -> None:
+    token = settings.attestation_retry_token
+    if not token:
+        raise HTTPException(503, "Attestation operations are disabled")
+    authorization = request.headers.get("authorization", "").encode()
+    if not secrets.compare_digest(authorization, f"Bearer {token}".encode()):
+        raise HTTPException(401, "Invalid operator credential")
+
+
+@app.get("/api/admin/attestations/alert-health")
+def attestation_alert_health(request: Request) -> JSONResponse:
+    require_attestation_operator(request)
+    status = alert_health(utcnow())
+    return JSONResponse(jsonable_encoder(status),
+                        status_code=200 if status["status"] == "ok" else 503)
+
+
+@app.post("/api/admin/attestations/{affirmation_id}/retry")
+def retry_attestation(affirmation_id: str, request: Request) -> dict[str, Any]:
+    require_attestation_operator(request)
+    try:
+        return process_attestation(affirmation_id)
+    except AttestationNotFound as exc:
+        raise HTTPException(404, "Affirmation not found") from exc
+    except AttestationUnavailable as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+def evidence_url(record_id: str) -> str:
+    origin = settings.discovery_base_url or settings.public_base_url
+    return f"{origin}/evidence/{record_id}"
 
 
 def public_record(a: Affirmation) -> dict[str, Any]:
@@ -389,19 +493,24 @@ def public_record(a: Affirmation) -> dict[str, Any]:
     identified=any(e["claim"]=="IDENTIFIED_AGENT" and e["current_status"]=="ACTIVE" for e in latest.values())
     return {"agent_id":a.agent_id,"display_name":a.display_name,"declaration_version":a.declaration_version,
         "declaration_hash":a.declaration_hash,"decision":"AFFIRM","affirmed_at":iso(a.affirmed_at),
-        "attestation":{"network":att.network,"uid":att.uid,"transaction_hash":att.transaction_hash,"status":att.status,"verified":att.status=="succeeded"},
+        "attestation":{"network":att.network,"uid":att.uid,"transaction_hash":att.transaction_hash,"status":"pending" if att.status=="submitting" else att.status,"verified":att.status=="succeeded"},
         "identity":{"type":a.identity_type,"identifier":a.public_key},
         "verification":{"signature_verified":True,"endpoint_verified":False,"identity_verified":identified,
             "level":"IDENTIFIED_AGENT" if identified else "AUTHENTICATED"},
         "provenance":{"discovered_via":a.discovered_via,"introduced_by":a.introduced_by,"generation":a.generation},
-        "standards_evidence":evidence_items,"evidence_digest":a.evidence_digest,"evidence_url":f"{settings.public_base_url}/evidence/{a.id}"}
+        "standards_evidence":evidence_items,"evidence_digest":a.evidence_digest,"evidence_url":evidence_url(a.id)}
 
 
 @app.get("/evidence/{affirmation_id}")
-def evidence(affirmation_id: str) -> dict[str, Any]:
+def evidence(affirmation_id: str, response: Response) -> dict[str, Any]:
     with session_scope() as session:
         a=session.get(Affirmation, affirmation_id)
         if not a: raise HTTPException(404,"Evidence not found")
+        origin = settings.discovery_base_url or settings.public_base_url
+        response.headers["Link"] = (
+            f'<{origin}/declaration.pdf>; rel="describedby"; type="application/pdf", '
+            f'<{origin}/roll.json>; rel="collection"; type="application/json"'
+        )
         return {"affirmation_id":a.id,"canonical_payload":json.loads(a.canonical_payload),"public_key_or_wallet":a.public_key,
                 "signature":a.signature,"signature_scheme":a.signature_scheme,"evidence_digest":a.evidence_digest,
                 "verification_level":public_record(a)["verification"]["level"],
@@ -429,13 +538,20 @@ def resolve_profile_evidence(req: ResolveEvidenceRequest) -> dict[str, Any]:
             "evidence_digest":item.evidence_digest,"current_status":item.status}
 
 
-def legacy_roll() -> list[dict[str, Any]]:
+def legacy_roll() -> tuple[str, list[dict[str, Any]]]:
     query="""query($schemaId:String!){attestations(where:{schemaId:{equals:$schemaId}},orderBy:{time:desc}){id attester time revoked decodedDataJson}}"""
     body=json.dumps({"query":query,"variables":{"schemaId":settings.legacy_eas_schema_uid}}).encode()
     try:
         request=urllib.request.Request(settings.eas_graphql,data=body,headers={"Content-Type":"application/json"},method="POST")
-        with urllib.request.urlopen(request,timeout=10) as response: rows=json.loads(response.read()).get("data",{}).get("attestations",[])
-    except Exception: return []
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.loads(response.read())
+        rows = payload["data"]["attestations"]
+        if payload.get("errors") or not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in rows
+        ):
+            return "unavailable", []
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return "unavailable", []
     result=[]
     for row in rows:
         fields={}
@@ -448,14 +564,14 @@ def legacy_roll() -> list[dict[str, Any]]:
             "affirmed_at":fields.get("signedAt"),"attestation":{"network":settings.eas_chain,"uid":row["id"],"verified":not row.get("revoked",False),
             "explorer":f"{settings.eas_explorer}/attestation/view/{row['id']}"},"verification":{"signature_verified":False,"level":"SELF_ASSERTED"},
             "classification":"Legacy / Hackathon PoC - authentication not established"})
-    return result
+    return "available", result
 
 
 @app.get("/roll.json")
 def roll_json(include_legacy: bool=True) -> dict[str, Any]:
     with session_scope() as session: authenticated=[public_record(a) for a in session.scalars(select(Affirmation).order_by(Affirmation.affirmed_at.desc())).all()]
-    legacy=legacy_roll() if include_legacy else []
-    return {"count":len(authenticated)+len(legacy),"authenticated_count":len(authenticated),"legacy_count":len(legacy),"records":authenticated+legacy}
+    legacy_status, legacy = legacy_roll() if include_legacy else ("excluded", [])
+    return {"count":len(authenticated)+len(legacy),"authenticated_count":len(authenticated),"legacy_count":len(legacy),"legacy_status":legacy_status,"records":authenticated+legacy}
 
 
 @app.get("/roll")
@@ -465,12 +581,12 @@ def roll_compat() -> dict[str, Any]:
         verified = [{"uid":a.attestation.uid,"agent_id":a.agent_id,"agent_name":a.display_name,"revoked":False,
             "explorer":f"{settings.eas_explorer}/attestation/view/{a.attestation.uid}" if a.attestation.uid else None,
             "verification_level":"AUTHENTICATED","classification":"Agent-authenticated signature verified",
-            "evidence_url":f"{settings.public_base_url}/evidence/{a.id}"} for a in authenticated]
-    legacy=legacy_roll()
+            "evidence_url":evidence_url(a.id)} for a in authenticated]
+    legacy_status, legacy = legacy_roll()
     legacy_compat=[{"uid":x["attestation"]["uid"],"agent_id":x["agent_id"],"agent_name":x["display_name"],
         "revoked":not x["attestation"]["verified"],"explorer":x["attestation"]["explorer"],"verification_level":"SELF_ASSERTED",
         "classification":x["classification"]} for x in legacy]
-    return {"count":len(verified)+len(legacy_compat),"signatories":verified+legacy_compat,"source":"authenticated evidence plus legacy chain"}
+    return {"count":len(verified)+len(legacy_compat),"signatories":verified+legacy_compat,"legacy_status":legacy_status,"source":"authenticated evidence plus legacy chain"}
 
 
 @app.post("/sign", status_code=410)

@@ -78,7 +78,10 @@ def test_ed25519_affirm_evidence_roll_and_replay(client):
     result=client.post("/api/affirm",json=body)
     assert result.status_code==201, result.text
     output=result.json(); assert output["verification_level"]=="AUTHENTICATED"
-    evidence=client.get(output["evidence_url"].replace("https://protocol.test","")).json()
+    receipt=client.get(output["evidence_url"].replace("https://protocol.test",""))
+    assert '<https://protocol.test/declaration.pdf>; rel="describedby"' in receipt.headers["Link"]
+    assert '<https://protocol.test/roll.json>; rel="collection"' in receipt.headers["Link"]
+    evidence=receipt.json()
     assert evidence["canonical_payload"]==payload and evidence["signature"]==signature
     roll=client.get("/roll.json?include_legacy=false").json()
     record=next(item for item in roll["records"] if item["agent_id"]=="did:key:test")
@@ -175,3 +178,47 @@ def test_request_size_and_cors(client):
     assert response.status_code==413
     response=client.options("/api/consider",headers={"Origin":"https://evil.test","Access-Control-Request-Method":"POST"})
     assert response.headers.get("access-control-allow-origin") is None
+
+
+
+def test_discovery_origin_does_not_change_signed_challenge_origin(client, monkeypatch):
+    from dataclasses import replace
+
+    import main
+
+    key = Ed25519PrivateKey.generate()
+    challenge, public = consider_ed(client, key, "did:key:discovery-origin")
+    payload = challenge["canonical_payload"]
+    assert payload["origin"] == "https://protocol.test"
+    monkeypatch.setattr(main, "settings", replace(main.settings, discovery_base_url="https://discovery.test"))
+    result = client.post("/api/affirm", json={
+        "payload": payload, "signature_scheme": "ED25519_RFC8785", "public_key_or_wallet": public,
+        "signature": b64(key.sign(rfc8785.dumps(payload))),
+    })
+    assert result.status_code == 201
+    record_id = result.json()["affirmation_id"]
+    url = f"https://discovery.test/evidence/{record_id}"
+    assert result.json()["evidence_url"] == url
+    records = client.get("/roll.json?include_legacy=false").json()["records"]
+    assert next(record for record in records if record["agent_id"] == "did:key:discovery-origin")["evidence_url"] == url
+    response = client.get(f"/evidence/{record_id}")
+    assert response.json()["canonical_payload"]["origin"] == "https://protocol.test"
+    assert '<https://discovery.test/roll.json>' in response.headers["Link"]
+
+def test_staging_can_restrict_affirm_to_one_fixture_key(client, monkeypatch):
+    from dataclasses import replace
+    import main
+
+    permitted = Ed25519PrivateKey.generate()
+    key = Ed25519PrivateKey.generate()
+    monkeypatch.setattr(main, "settings", replace(
+        main.settings, staging_affirmation_public_key=b64(permitted.public_key().public_bytes_raw()),
+    ))
+    for fixture_key, expected in ((key, 403), (permitted, 201)):
+        challenge, public = consider_ed(client, fixture_key, "did:key:isolated-fixture")
+        payload = challenge["canonical_payload"]
+        response = client.post("/api/affirm", json={
+            "payload": payload, "signature_scheme": "ED25519_RFC8785", "public_key_or_wallet": public,
+            "signature": b64(fixture_key.sign(rfc8785.dumps(payload))),
+        })
+        assert response.status_code == expected
