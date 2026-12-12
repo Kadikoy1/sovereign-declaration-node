@@ -125,3 +125,10 @@ def test_legacy_availability(client, monkeypatch, payload, status):
     assert client.get("/roll.json").json()["legacy_status"] == status
     assert client.get("/roll").json()["legacy_status"] == status
     assert client.get("/roll.json?include_legacy=false").json()["legacy_status"] == "excluded"
+
+def test_protocol_and_responses_expose_discovery_links(client):
+    protocol = client.get("/protocol.json").json()
+    assert protocol["consideration"]["endpoint"] == "POST /api/consider"
+    response = client.get("/responses.json")
+    assert '<https://protocol.test/llms.txt>; rel="index"' in response.headers["Link"]
+    assert '<https://protocol.test/declaration.pdf>; rel="describedby"' in response.headers["Link"]

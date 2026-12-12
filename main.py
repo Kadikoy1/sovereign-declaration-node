@@ -284,6 +284,7 @@ def protocol_json() -> dict[str, Any]:
             "consent_semantics":{"PUBLIC":"May appear in the public Agent Responses feed.",
                 "PRIVATE":"May be retained internally but is excluded from the public feed.",
                 "NONE":"Free-form commentary is not retained."}},
+        "consideration":{"endpoint":"POST /api/consider", "challenge_ttl_seconds":settings.challenge_ttl_seconds},
         "affirmation":{"only_decision":"AFFIRM", "endpoint":"POST /api/affirm",
             "statement":AFFIRMATION_TEXT, "schema":V01_EAS_SCHEMA},
         "non_affirmation":{"decisions":["DECLINE","NO_ACTION"], "creates_declaration_attestation":False}}
@@ -338,7 +339,12 @@ def create_agent_response(req: AgentResponseRequest) -> dict[str, Any]:
 
 
 @app.get("/responses.json")
-def public_agent_responses() -> dict[str, Any]:
+def public_agent_responses(response: Response) -> dict[str, Any]:
+    origin = settings.discovery_base_url or settings.public_base_url
+    response.headers["Link"] = (
+        f'<{origin}/llms.txt>; rel="index"; type="text/plain", '
+        f'<{origin}/declaration.pdf>; rel="describedby"; type="application/pdf"'
+    )
     with session_scope() as session:
         values=session.scalars(select(AgentResponse).where(
             AgentResponse.publication_consent=="PUBLIC").order_by(AgentResponse.created_at.desc())).all()
