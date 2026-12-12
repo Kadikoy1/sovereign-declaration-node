@@ -55,6 +55,9 @@ async function build() {
   await mkdir(output, { recursive: true });
   await cp(source, output, { recursive: true });
   const snapshot = await readSnapshot(process.env.ROLL_SNAPSHOT_ORIGIN);
+  if (process.env.ROLL_SNAPSHOT_REQUIRE_AVAILABLE === "true" && snapshot.status !== "available") {
+    throw new Error("The complete public roll is unavailable; keep the current deployment");
+  }
   const html = await readFile(new URL("index.html", source), "utf8");
   await Promise.all([
     writeFile(new URL("index.html", output), renderSnapshot(html, snapshot)),

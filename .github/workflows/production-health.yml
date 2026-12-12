@@ -1,0 +1,76 @@
+name: Check production signing and alert health
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+    inputs:
+      incident_test:
+        description: Send a labelled test through the incident path without changing production
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: production-health
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main' && (vars.PRODUCTION_MONITOR_ENABLED == 'true' || github.event_name == 'workflow_dispatch')
+    environment: production-monitor
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Probe the public roll and Railway alert health
+        if: inputs.incident_test != true
+        env:
+          ALERT_HEALTH_TOKEN: ${{ secrets.PRODUCTION_ALERT_HEALTH_TOKEN }}
+        run: node scripts/production-operations.mjs probe
+      - name: Verify the incident notification path
+        if: inputs.incident_test == true
+        run: exit 1
+      - name: Record successful monitoring independently
+        if: inputs.incident_test != true
+        env:
+          HEALTHCHECK_PING_URL: ${{ secrets.PRODUCTION_MONITOR_PING_URL }}
+        run: node scripts/production-operations.mjs heartbeat
+      - name: Find or open the production incident
+        if: failure() && inputs.incident_test != true
+        id: incident
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INCIDENT_TITLE: Sovereign Agents production health check failing
+        run: |
+          set -euo pipefail
+          issues=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "$INCIDENT_TITLE in:title" --json number,title,author)
+          issue=$(jq -r --arg title "$INCIDENT_TITLE" '[.[] | select(.title == $title and (.author.login == "app/github-actions" or .author.login == "github-actions[bot]")) | .number] | first // empty' <<< "$issues")
+          if [[ -z "$issue" ]]; then
+            url=$(gh issue create --repo "$GITHUB_REPOSITORY" --title "$INCIDENT_TITLE" \
+              --body "A live roll, alert-health or independent heartbeat check failed. See https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Close this issue after verifying recovery.")
+            issue="${url##*/}"
+          fi
+          [[ "$issue" =~ ^[0-9]+$ ]]
+          printf 'issue=%s\n' "$issue" >> "$GITHUB_OUTPUT"
+      - name: Send the failure to Muse through AgentMail
+        if: failure()
+        env:
+          OPS_AGENTMAIL_SEND_KEY: ${{ secrets.PRODUCTION_OPS_AGENTMAIL_SEND_KEY }}
+          INCIDENT: ${{ steps.incident.outputs.issue }}
+          INCIDENT_TEST: ${{ inputs.incident_test }}
+        run: |
+          subject="production health check failed"
+          if [[ "$INCIDENT_TEST" == "true" ]]; then
+            subject="[TEST] production health incident"
+          fi
+          node scripts/production-operations.mjs notify "$subject" "$INCIDENT"
