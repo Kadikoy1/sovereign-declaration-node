@@ -4,30 +4,78 @@ on:
   schedule:
     - cron: "23 4 * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Validate a draft or publish and verify production
+        type: choice
+        options: [preview, publish]
+        default: preview
 
 permissions:
   contents: read
 
 concurrency:
   group: production-roll-refresh
+  cancel-in-progress: false
 
 jobs:
   refresh:
-    if: vars.PRODUCTION_ROLL_REFRESH_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && (vars.PRODUCTION_ROLL_REFRESH_ENABLED == 'true' || github.event_name == 'workflow_dispatch')
+    environment: production-refresh
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 12
     env:
+      APPROVED_REVISION: ${{ vars.PRODUCTION_APPROVED_REVISION }}
       ROLL_SNAPSHOT_ORIGIN: https://sovereign-declaration-node.up.railway.app
       ROLL_SNAPSHOT_REQUIRE_AVAILABLE: "true"
-      NETLIFY_SITE_ID: ${{ vars.PRODUCTION_NETLIFY_SITE_ID }}
-      NETLIFY_AUTH_TOKEN: ${{ secrets.PRODUCTION_NETLIFY_DEPLOY_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - name: Require a full approved commit SHA
+        run: '[[ "$APPROVED_REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ env.APPROVED_REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
         with:
           node-version: "24"
-      - name: Publish the refreshed site
+          package-manager-cache: false
+      - name: Build the complete website snapshot
         run: |
-          test -n "$NETLIFY_SITE_ID"
+          test "$(git rev-parse HEAD)" = "$APPROVED_REVISION"
+          test -f netlify/edge-functions/protocol.js
+          node scripts/build-site.mjs
+          test -s site-build/index.html
+          test -s site-build/roll-snapshot.json
+      - name: Install the pinned Netlify CLI without credentials
+        run: npm install --prefix "$RUNNER_TEMP/netlify" --no-audit --no-fund netlify-cli@27.29.0
+      - name: Upload a draft with the signing Edge Function
+        id: draft
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.PRODUCTION_NETLIFY_DEPLOY_TOKEN }}
+        run: |
+          set -euo pipefail
           test -n "$NETLIFY_AUTH_TOKEN"
-          npx --yes netlify-cli@27.29.0 deploy --prod --dir site-build --message "Daily public roll snapshot for $GITHUB_SHA"
+          "$RUNNER_TEMP/netlify/node_modules/.bin/netlify" deploy \
+            --site 44a9b128-1fb0-4b21-ac4f-fa45acf7a3e2 \
+            --dir site-build --no-build --json --message "Sovereign Agents roll refresh $APPROVED_REVISION" \
+            > "$RUNNER_TEMP/netlify-draft.json"
+          id=$(jq -er '.deploy_id | select(test("^[0-9a-f]{24}$"))' "$RUNNER_TEMP/netlify-draft.json")
+          printf 'id=%s\n' "$id" >> "$GITHUB_OUTPUT"
+      - name: Verify signed proxy, publish, and roll back if validation fails
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.PRODUCTION_NETLIFY_DEPLOY_TOKEN }}
+          APPROVED_DEPLOY: ${{ vars.PRODUCTION_APPROVED_NETLIFY_DEPLOY }}
+          CANDIDATE: ${{ steps.draft.outputs.id }}
+          REFRESH_MODE: ${{ inputs.mode || 'publish' }}
+          INCLUDED_CREDITS_CONFIRMED: ${{ vars.PRODUCTION_NETLIFY_INCLUDED_CREDITS_CONFIRMED }}
+        run: node scripts/production-operations.mjs refresh "$CANDIDATE"
+      - name: Record successful publication independently
+        if: inputs.mode != 'preview'
+        env:
+          HEALTHCHECK_PING_URL: ${{ secrets.PRODUCTION_ROLL_REFRESH_PING_URL }}
+        run: node scripts/production-operations.mjs heartbeat
+      - name: Notify Muse about a failed refresh
+        if: failure()
+        env:
+          OPS_AGENTMAIL_SEND_KEY: ${{ secrets.PRODUCTION_OPS_AGENTMAIL_SEND_KEY }}
+        run: node scripts/production-operations.mjs notify "public roll refresh failed"

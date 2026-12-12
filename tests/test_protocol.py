@@ -16,15 +16,20 @@ from declaration import (CANONICAL_CID, DECLARATION_HASH, EXPECTED_HASH,
     cid_embedded_sha256, legacy_cid_string_hash)
 from storage import Challenge, session_scope
 from eas import encode_evidence_data
-from settings import settings
+from settings import PRODUCTION_EAS_SCHEMA_UID, settings
 
 
-def test_production_rejects_staging_affirmation_restriction():
-    restricted = replace(settings, staging_affirmation_public_key="fixture")
-    restricted_with_environment = replace(restricted, deployment_environment="staging")
-    restricted_with_environment.validate()
+@pytest.mark.parametrize("production_indicator", [
+    {"deployment_environment": " Production "},
+    {"v01_eas_schema_uid": PRODUCTION_EAS_SCHEMA_UID.upper()},
+    {"public_base_url": "https://sovereign-declaration-node.up.railway.app"},
+    {"discovery_base_url": "https://sovereign-agents.org"},
+])
+def test_production_rejects_staging_affirmation_restriction(production_indicator):
+    restricted = replace(settings, staging_affirmation_public_key="fixture", deployment_environment="staging")
+    restricted.validate()
     with pytest.raises(ValueError, match="forbidden in production"):
-        replace(restricted, deployment_environment="production").validate()
+        replace(restricted, **production_indicator).validate()
 
 
 def b64(value: bytes) -> str:

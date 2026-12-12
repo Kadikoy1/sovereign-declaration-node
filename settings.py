@@ -4,6 +4,9 @@ import os
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+PRODUCTION_EAS_SCHEMA_UID = "0x6e862512944df6d4d8186a411777eb56b0ae45ec1a82f753c357df3e03e6ead8"
+PRODUCTION_HOSTS = {"sovereign-agents.org", "sovereign-declaration-node.up.railway.app"}
+
 
 def _origins() -> tuple[str, ...]:
     value = os.getenv("CORS_ORIGINS", "http://127.0.0.1:8000")
@@ -55,8 +58,14 @@ class Settings:
         return bool(self.attestation_alert_url or self.agentmail_configured)
 
     def validate(self) -> None:
-        if self.deployment_environment.casefold() == "production" and self.staging_affirmation_public_key:
-            raise ValueError("STAGING_AFFIRMATION_PUBLIC_KEY is forbidden in production")
+        if self.staging_affirmation_public_key:
+            if (
+                self.deployment_environment.strip().casefold() == "production"
+                or self.v01_eas_schema_uid.strip().casefold() == PRODUCTION_EAS_SCHEMA_UID
+                or urlsplit(self.public_base_url).hostname in PRODUCTION_HOSTS
+                or urlsplit(self.discovery_base_url).hostname in PRODUCTION_HOSTS
+            ):
+                raise ValueError("STAGING_AFFIRMATION_PUBLIC_KEY is forbidden in production")
         if not 30 <= self.challenge_ttl_seconds <= 900:
             raise ValueError("CHALLENGE_TTL_SECONDS must be between 30 and 900")
         if self.database_url.startswith("postgres://"):
