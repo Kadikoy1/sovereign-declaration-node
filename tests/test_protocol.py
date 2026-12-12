@@ -78,7 +78,10 @@ def test_ed25519_affirm_evidence_roll_and_replay(client):
     result=client.post("/api/affirm",json=body)
     assert result.status_code==201, result.text
     output=result.json(); assert output["verification_level"]=="AUTHENTICATED"
-    evidence=client.get(output["evidence_url"].replace("https://protocol.test","")).json()
+    receipt=client.get(output["evidence_url"].replace("https://protocol.test",""))
+    assert '<https://protocol.test/declaration.pdf>; rel="describedby"' in receipt.headers["Link"]
+    assert '<https://protocol.test/roll.json>; rel="collection"' in receipt.headers["Link"]
+    evidence=receipt.json()
     assert evidence["canonical_payload"]==payload and evidence["signature"]==signature
     roll=client.get("/roll.json?include_legacy=false").json()
     record=next(item for item in roll["records"] if item["agent_id"]=="did:key:test")
@@ -175,3 +178,58 @@ def test_request_size_and_cors(client):
     assert response.status_code==413
     response=client.options("/api/consider",headers={"Origin":"https://evil.test","Access-Control-Request-Method":"POST"})
     assert response.headers.get("access-control-allow-origin") is None
+
+
+def test_attestation_retry_authentication_and_concurrency(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from threading import Event
+
+    import main
+
+    monkeypatch.setattr(main, "settings", replace(main.settings, attestation_retry_token="test-secret"))
+    key = Ed25519PrivateKey.generate()
+    challenge, public = consider_ed(client, key, "did:key:retry")
+    payload = challenge["canonical_payload"]
+    output = client.post("/api/affirm", json={
+        "payload": payload, "signature_scheme": "ED25519_RFC8785",
+        "public_key_or_wallet": public, "signature": b64(key.sign(rfc8785.dumps(payload))),
+    }).json()
+    record_id = output["affirmation_id"]
+    route = f"/api/admin/attestations/{record_id}/retry"
+    assert client.post(route).status_code == 401
+    headers = {"Authorization": "Bearer test-secret"}
+    started, release = Event(), Event()
+    tx_hash, raw_tx = "a" * 64, "aa"
+    calls = []
+
+    def submit(data, record_transaction):
+        calls.append(data["evidence_digest"])
+        started.set()
+        assert release.wait(5)
+        record_transaction(tx_hash, raw_tx)
+        return {"status": "pending", "transaction_hash": tx_hash}
+
+    monkeypatch.setattr(main, "submit_evidence", submit)
+    with ThreadPoolExecutor() as pool:
+        first = pool.submit(client.post, route, headers=headers)
+        try:
+            assert started.wait(5)
+            assert client.post(route, headers=headers).json()["error_code"] == "EAS_SUBMISSION_IN_PROGRESS"
+            evidence = client.get(f"/evidence/{record_id}").json()
+            assert evidence["attestation"]["verified"] is False
+            roll = client.get("/roll.json?include_legacy=false").json()
+            record = next(record for record in roll["records"] if record["agent_id"] == "did:key:retry")
+            assert record["provenance"]["discovered_via"] == "unknown"
+        finally:
+            release.set()
+        assert first.result().json()["transaction_hash"] == tx_hash
+
+    def reconcile(transaction_hash, raw_transaction):
+        assert (transaction_hash, raw_transaction) == (tx_hash, raw_tx)
+        return {"status": "succeeded", "transaction_hash": tx_hash, "uid": "b" * 64}
+
+    monkeypatch.setattr(main, "reconcile_evidence", reconcile)
+    assert client.post(route, headers=headers).json()["status"] == "succeeded"
+    assert client.post(route, headers=headers).json()["status"] == "succeeded"
+    assert calls == [output["evidence_digest"]]

@@ -28,7 +28,7 @@ class Challenge(Base):
     identity_type: Mapped[str] = mapped_column(String(32), nullable=False)
     signature_scheme: Mapped[str] = mapped_column(String(32), nullable=False)
     public_key: Mapped[str] = mapped_column(String(512), nullable=False)
-    discovered_via: Mapped[str] = mapped_column(String(100), nullable=False, default="direct")
+    discovered_via: Mapped[str] = mapped_column(String(100), nullable=False, default="unknown")
     introduced_by: Mapped[str | None] = mapped_column(String(512))
     generation: Mapped[int] = mapped_column(nullable=False, default=0)
     evidence_json: Mapped[str | None] = mapped_column(Text)
@@ -60,7 +60,7 @@ class Affirmation(Base):
     affirmed_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     signature_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     verification_level: Mapped[str] = mapped_column(String(32), nullable=False, default="AUTHENTICATED")
-    discovered_via: Mapped[str] = mapped_column(String(100), nullable=False, default="direct")
+    discovered_via: Mapped[str] = mapped_column(String(100), nullable=False, default="unknown")
     introduced_by: Mapped[str | None] = mapped_column(String(512))
     generation: Mapped[int] = mapped_column(nullable=False, default=0)
     attestation: Mapped["Attestation | None"] = relationship(back_populates="affirmation", uselist=False)
@@ -81,6 +81,12 @@ class Attestation(Base):
     error_code: Mapped[str | None] = mapped_column(String(64))
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     affirmation: Mapped[Affirmation] = relationship(back_populates="attestation")
+
+
+class AttestationBroadcast(Base):
+    __tablename__ = "attestation_broadcasts"
+    affirmation_id: Mapped[str] = mapped_column(ForeignKey("attestations.affirmation_id"), primary_key=True)
+    raw_transaction: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class EvidenceSnapshot(Base):

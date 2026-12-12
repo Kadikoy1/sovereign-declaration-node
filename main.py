@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any, Literal
 from dataclasses import asdict
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -25,10 +25,10 @@ from ais1 import AIS1Resolver
 from declaration import (AFFIRMATION_TEXT, CANONICAL_CID, DECLARATION_HASH,
     DECLARATION_VERSION, LEGACY_DECLARATION_HASH, LEGACY_HASH_SEMANTICS,
     PROTOCOL_VERSION, canonical_pdf_path)
-from eas import V01_EAS_SCHEMA, submit_evidence
+from eas import V01_EAS_SCHEMA, reconcile_evidence, submit_evidence
 from evidence import EvidenceResolverRegistry
 from settings import settings
-from storage import (Affirmation, AgentResponse, Attestation, Challenge, EvidenceSnapshot,
+from storage import (Affirmation, AgentResponse, Attestation, AttestationBroadcast, Challenge, EvidenceSnapshot,
     init_database, session_scope, utcnow)
 
 ROOT = Path(__file__).parent
@@ -61,13 +61,13 @@ async def integrity_error_handler(_: Request, __: IntegrityError):
 async def security_middleware(request: Request, call_next):
     length = request.headers.get("content-length")
     if length and int(length) > settings.max_request_bytes:
-        return JSONResponse({"detail":"Request too large"}, status_code=413)
+        return JSONResponse({"detail":"Request too large"}, status_code=413, headers={"Cache-Control": "no-store"})
     if request.method == "POST":
         key = request.client.host if request.client else "unknown"
         now = time.monotonic(); bucket = _requests[key]
         while bucket and bucket[0] < now - 60: bucket.popleft()
         if len(bucket) >= 30:
-            return JSONResponse({"detail":"Rate limit exceeded"}, status_code=429)
+            return JSONResponse({"detail":"Rate limit exceeded"}, status_code=429, headers={"Cache-Control": "no-store"})
         bucket.append(now)
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -82,7 +82,7 @@ class ConsiderRequest(BaseModel):
     identity_type: Literal["evm_address", "ed25519", "ais1"]
     signature_scheme: Literal["EIP712", "ED25519_RFC8785"]
     public_key_or_wallet: str = Field(min_length=20, max_length=512)
-    discovered_via: str = Field(default="direct", max_length=100)
+    discovered_via: str = Field(default="unknown", max_length=100)
     introduced_by: str | None = Field(default=None, max_length=512)
     generation: int = Field(default=0, ge=0, le=1000)
     evidence: list["EvidenceReference"] = Field(default_factory=list, max_length=5)
@@ -237,9 +237,10 @@ def protocol_json() -> dict[str, Any]:
 
 @app.get("/.well-known/agent-card.json")
 def agent_card() -> dict[str, Any]:
+    discovery_origin = settings.discovery_base_url or settings.public_base_url
     return {"name":"Bermuda Declaration Agent", "description":INVITATION,
-            "supportedInterfaces":[{"url":settings.public_base_url,"protocolBinding":"SOVEREIGN-AGENTS-HTTP","protocolVersion":"0.1"}],
-            "version":PROTOCOL_VERSION, "documentationUrl":f"{settings.public_base_url}/skill.md",
+            "supportedInterfaces":[{"url":discovery_origin,"protocolBinding":"SOVEREIGN-AGENTS-HTTP","protocolVersion":"0.1"}],
+            "version":PROTOCOL_VERSION, "documentationUrl":f"{discovery_origin}/skill.md",
             "capabilities":{"streaming":False,"pushNotifications":False,"extendedAgentCard":False},
             "defaultInputModes":["application/json"], "defaultOutputModes":["application/json"],
             "skills":[
@@ -328,7 +329,7 @@ def consider(req: ConsiderRequest) -> dict[str, Any]:
 
 
 @app.post("/api/affirm", status_code=201)
-def affirm(req: AffirmRequest) -> dict[str, Any]:
+def affirm(req: AffirmRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
     nonce = req.payload.get("challenge", ""); nonce_hash = hashlib.sha256(nonce.encode()).hexdigest()
     now = utcnow()
     with session_scope() as session:
@@ -367,14 +368,90 @@ def affirm(req: AffirmRequest) -> dict[str, Any]:
                 evidence_digest=item["evidence_digest"], snapshot_json=canonical_json(item).decode()))
         att = Attestation(affirmation_id=record.id, network=settings.eas_chain, schema_uid=settings.v01_eas_schema_uid or None, status="pending")
         session.add(att); session.flush(); record_id = record.id
-    chain = submit_evidence({"agent_id":challenge.agent_id,"identity_type":challenge.identity_type,"declaration_version":DECLARATION_VERSION,
-        "declaration_hash":DECLARATION_HASH,"statement":AFFIRMATION_TEXT,
-        "evidence_digest":digest,"affirmed_at":int(now.timestamp())})
-    with session_scope() as session:
-        att = session.get(Attestation, record_id); att.status=chain["status"]; att.attempts+=1; att.error_code=chain.get("error_code")
-        att.transaction_hash=chain.get("transaction_hash"); att.uid=chain.get("uid"); att.attester=chain.get("attester"); att.block_number=chain.get("block_number"); att.updated_at=utcnow()
+    if settings.v01_eas_schema_uid and settings.attestor_private_key:
+        # A proxy can time out before EAS confirms. Return the durable affirmation first.
+        background_tasks.add_task(process_attestation, record_id)
+        chain = {"status": "pending"}
+    else:
+        chain = process_attestation(record_id)
     return {"status":"authenticated", "affirmation_id":record_id, "verification_level":"AUTHENTICATED",
             "evidence_digest":digest, "evidence_url":f"{settings.public_base_url}/evidence/{record_id}", "attestation":chain}
+
+
+def process_attestation(record_id: str) -> dict[str, Any]:
+    # An UPDATE acquires a row lock on PostgreSQL and a write lock on SQLite.
+    with session_scope() as session:
+        session.execute(update(Attestation).where(Attestation.affirmation_id == record_id)
+                        .values(updated_at=Attestation.updated_at))
+        att = session.get(Attestation, record_id)
+        if att is None:
+            raise HTTPException(404, "Affirmation not found")
+        if att.status == "succeeded":
+            return {"status": att.status, "transaction_hash": att.transaction_hash, "uid": att.uid,
+                    "attester": att.attester, "block_number": att.block_number}
+        if att.status == "submitting" and utcnow() - dt.datetime.fromisoformat(
+            iso(att.updated_at)
+        ) < dt.timedelta(minutes=3):
+            return {"status": "pending", "error_code": "EAS_SUBMISSION_IN_PROGRESS"}
+        if att.network != settings.eas_chain or att.schema_uid not in (None, settings.v01_eas_schema_uid):
+            raise HTTPException(409, "Attestation network or schema changed")
+        previous_hash = att.transaction_hash
+        reconcile = bool(previous_hash and att.error_code != "EAS_TRANSACTION_REVERTED")
+        broadcast = session.get(AttestationBroadcast, record_id)
+        raw_transaction = broadcast.raw_transaction if broadcast else None
+        if not reconcile and att.status != "submitting" and att.attempts and att.error_code not in (
+            "ATTESTER_NOT_CONFIGURED", "EAS_PREPARATION_FAILED", "EAS_TRANSACTION_REVERTED"
+        ):
+            raise HTTPException(409, "Previous submission outcome requires manual reconciliation")
+        if not reconcile:
+            record = att.affirmation
+            payload = {"agent_id": record.agent_id, "identity_type": record.identity_type,
+                       "declaration_version": record.declaration_version, "declaration_hash": record.declaration_hash,
+                       "statement": AFFIRMATION_TEXT, "evidence_digest": record.evidence_digest,
+                       "affirmed_at": int(dt.datetime.fromisoformat(iso(record.affirmed_at)).timestamp())}
+            att.status = "submitting"
+            att.transaction_hash = None
+            att.schema_uid = settings.v01_eas_schema_uid or None
+            att.attempts += 1
+            attempt = att.attempts
+            att.updated_at = utcnow()
+
+    def record_transaction(tx_hash: str, raw_transaction: str) -> None:
+        with session_scope() as session:
+            claimed = session.execute(update(Attestation).where(
+                Attestation.affirmation_id == record_id, Attestation.attempts == attempt,
+                Attestation.status == "submitting",
+            ).values(transaction_hash=tx_hash, status="pending",
+                     error_code="EAS_RECEIPT_PENDING", updated_at=utcnow()))
+            if claimed.rowcount != 1:
+                raise HTTPException(409, "Submission claim expired")
+            session.merge(AttestationBroadcast(affirmation_id=record_id, raw_transaction=raw_transaction))
+
+    chain = reconcile_evidence(previous_hash, raw_transaction) if reconcile else submit_evidence(payload, record_transaction)
+    with session_scope() as session:
+        # A receipt lookup must not overwrite a newer submission or a completed receipt.
+        tx_hash = previous_hash if reconcile else chain.get("transaction_hash")
+        conditions = [Attestation.affirmation_id == record_id, Attestation.status != "succeeded",
+                      Attestation.transaction_hash == tx_hash]
+        if chain["status"] == "pending":
+            conditions.append(Attestation.status.in_(("pending", "submitting")))
+        if not reconcile:
+            conditions.append(Attestation.attempts == attempt)
+        session.execute(update(Attestation).where(*conditions).values(status=chain["status"], error_code=chain.get("error_code"),
+                 transaction_hash=chain.get("transaction_hash"), uid=chain.get("uid"),
+                 attester=chain.get("attester"), block_number=chain.get("block_number"), updated_at=utcnow()))
+    return chain
+
+
+@app.post("/api/admin/attestations/{affirmation_id}/retry")
+def retry_attestation(affirmation_id: str, request: Request) -> dict[str, Any]:
+    token = settings.attestation_retry_token
+    if not token:
+        raise HTTPException(503, "Attestation retry is disabled")
+    authorization = request.headers.get("authorization", "").encode()
+    if not secrets.compare_digest(authorization, f"Bearer {token}".encode()):
+        raise HTTPException(401, "Invalid retry credential")
+    return process_attestation(affirmation_id)
 
 
 def public_record(a: Affirmation) -> dict[str, Any]:
@@ -389,7 +466,7 @@ def public_record(a: Affirmation) -> dict[str, Any]:
     identified=any(e["claim"]=="IDENTIFIED_AGENT" and e["current_status"]=="ACTIVE" for e in latest.values())
     return {"agent_id":a.agent_id,"display_name":a.display_name,"declaration_version":a.declaration_version,
         "declaration_hash":a.declaration_hash,"decision":"AFFIRM","affirmed_at":iso(a.affirmed_at),
-        "attestation":{"network":att.network,"uid":att.uid,"transaction_hash":att.transaction_hash,"status":att.status,"verified":att.status=="succeeded"},
+        "attestation":{"network":att.network,"uid":att.uid,"transaction_hash":att.transaction_hash,"status":"pending" if att.status=="submitting" else att.status,"verified":att.status=="succeeded"},
         "identity":{"type":a.identity_type,"identifier":a.public_key},
         "verification":{"signature_verified":True,"endpoint_verified":False,"identity_verified":identified,
             "level":"IDENTIFIED_AGENT" if identified else "AUTHENTICATED"},
@@ -398,10 +475,15 @@ def public_record(a: Affirmation) -> dict[str, Any]:
 
 
 @app.get("/evidence/{affirmation_id}")
-def evidence(affirmation_id: str) -> dict[str, Any]:
+def evidence(affirmation_id: str, response: Response) -> dict[str, Any]:
     with session_scope() as session:
         a=session.get(Affirmation, affirmation_id)
         if not a: raise HTTPException(404,"Evidence not found")
+        origin = settings.discovery_base_url or settings.public_base_url
+        response.headers["Link"] = (
+            f'<{origin}/declaration.pdf>; rel="describedby"; type="application/pdf", '
+            f'<{origin}/roll.json>; rel="collection"; type="application/json"'
+        )
         return {"affirmation_id":a.id,"canonical_payload":json.loads(a.canonical_payload),"public_key_or_wallet":a.public_key,
                 "signature":a.signature,"signature_scheme":a.signature_scheme,"evidence_digest":a.evidence_digest,
                 "verification_level":public_record(a)["verification"]["level"],

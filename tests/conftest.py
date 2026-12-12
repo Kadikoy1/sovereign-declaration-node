@@ -22,7 +22,7 @@ def reset_in_memory_rate_limit():
 
 @pytest.fixture(scope="session")
 def client():
-    main.submit_evidence = lambda _: {"status":"pending","error_code":"ATTESTER_NOT_CONFIGURED"}
+    main.submit_evidence = lambda _, record_transaction: {"status":"pending","error_code":"ATTESTER_NOT_CONFIGURED"}
     with TestClient(main.app) as value:
         yield value
     engine.dispose()

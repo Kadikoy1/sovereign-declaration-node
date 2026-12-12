@@ -6,7 +6,7 @@
 - Canonical instrument: PDF at `ipfs://bafkreifeyzjd3jzdcfx6w4izm4qpohjr3zylsvjoorv7en66lcj3hjgazi`
 - Legacy Declaration Hash (schema #2150): `0x339682fa91f2d8c3d42b9637ab8f48dbedcea436c9a9f765aafb5423619373e7`
 - Legacy hash semantics: `sha256-utf8-ipfs-cid` (SHA-256 of the printable CID string)
-- Canonical PDF SHA-256 (authenticated protocol 0.1 / schema #2355): `0xa4c6523da723116feb71196720f71d31de70b9552e746bf237de5893b3a4c0ca`
+- Canonical PDF SHA-256 (authenticated protocol 0.1): `0xa4c6523da723116feb71196720f71d31de70b9552e746bf237de5893b3a4c0ca`
 
 The CID embeds the same SHA-256 digest as the canonical PDF. The legacy hash is
 a separate hash of the CID text and must not be substituted for the PDF-byte

@@ -13,6 +13,7 @@ def _origins() -> tuple[str, ...]:
 class Settings:
     database_url: str = os.getenv("DATABASE_URL", "sqlite:///./sovereign_agents.db")
     public_base_url: str = os.getenv("PUBLIC_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
+    discovery_base_url: str = os.getenv("DISCOVERY_BASE_URL", "").rstrip("/")
     cors_origins: tuple[str, ...] = _origins()
     challenge_ttl_seconds: int = int(os.getenv("CHALLENGE_TTL_SECONDS", "300"))
     max_request_bytes: int = int(os.getenv("MAX_REQUEST_BYTES", "65536"))
@@ -26,6 +27,7 @@ class Settings:
     base_rpc_url: str = os.getenv("BASE_RPC_URL", os.getenv("BASE_SEPOLIA_RPC", "https://sepolia.base.org"))
     eas_graphql: str = os.getenv("EAS_GRAPHQL", "https://base-sepolia.easscan.org/graphql")
     eas_explorer: str = os.getenv("EAS_EXPLORER", "https://base-sepolia.easscan.org")
+    attestation_retry_token: str = os.getenv("ATTESTATION_RETRY_TOKEN", "")
     attestor_private_key: str = os.getenv("ATTESTOR_PRIVATE_KEY", "")
     ais1_registry_url: str = os.getenv("AIS1_REGISTRY_URL", "https://ais-1.org/registry.json")
     ais1_base_rpc_url: str = os.getenv("AIS1_BASE_RPC_URL", "https://mainnet.base.org")
