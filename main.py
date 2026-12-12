@@ -50,24 +50,24 @@ INVITATION = (
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_database()
-    recovery = asyncio.create_task(attestation_recovery_loop())
+    recovery = asyncio.create_task(operational_loop(sweep_attestations, 60))
+    notifications = asyncio.create_task(operational_loop(deliver_alerts, 15))
     try:
         yield
     finally:
-        recovery.cancel()
+        for task in (recovery, notifications):
+            task.cancel()
         with suppress(asyncio.CancelledError):
-            await recovery
+            await asyncio.gather(recovery, notifications)
 
 
-async def attestation_recovery_loop() -> None:
+async def operational_loop(operation, interval: int) -> None:
     while True:
         try:
-            await asyncio.to_thread(sweep_attestations)
-            await asyncio.to_thread(deliver_alerts)
+            await asyncio.to_thread(operation)
         except SQLAlchemyError:
-            LOG.warning("Attestation sweep deferred because the database is unavailable")
-        await asyncio.sleep(60)
-
+            LOG.warning("%s deferred because the database is unavailable", operation.__name__)
+        await asyncio.sleep(interval)
 
 
 app = FastAPI(title="Bermuda Declaration Agent", version=PROTOCOL_VERSION, lifespan=lifespan)
